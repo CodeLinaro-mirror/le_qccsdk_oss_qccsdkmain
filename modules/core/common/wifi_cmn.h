@@ -330,6 +330,7 @@ system Feature Flags,|    |System Feature Flags,|	   |  system Feature Flags,|  
 // NT_FN_RA should be defined to enable rate adaptation
 #ifndef NT_FN_RA
 #define NT_FN_RA
+#define NT_FN_MCS_BITMAP_WAR
 // NT_FN_SNIFFER should be defined to enable sniffer
 #ifndef NT_FN_SNIFFER
 #define NT_FN_SNIFFER
