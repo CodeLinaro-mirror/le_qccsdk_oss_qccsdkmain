@@ -519,14 +519,21 @@ NT_BOOL rx_ftm_req(devh_t *dev, IEEE80211_2016_FTM_REQUEST_FRAME *rx_ftm_req_fra
 NT_BOOL rx_ftm_resp(IEEE80211_2016_FTM_ACTION_FRAME *rx_ftm_resp_frame, devh_t *dev);
 #endif  // NT_FN_FTM_11V
 
-uint64_t nt_rtt_calculation(uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4, uint32_t fac);
-uint64_t nt_distance_cal(uint64_t rtt_ftm);
+int64_t nt_rtt_calculation(uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4, uint32_t fac);
+int64_t nt_distance_cal(int64_t rtt_ftm);
 void nt_ftm_deinit(devh_t *dev);
 void nt_create_ftm_burst_period_timer(devh_t *dev, FTM_FIELDS_T *rxed_ftm_response_fileds);
 void nt_initiator_ftm_session_timout_timer_handler(devh_t *dev,
                                                    initiator_ftm_Session_timeout_timer_handler timer_state);
 void nt_rtt_clear_buffers();
-void nt_rtt_register_notify_callback(void (*callback)(uint64_t dist_cm));
+void nt_rtt_register_notify_callback(void (*callback)(int64_t dist_cm));
+
+/*
+ * Runtime access to RACTL_CHE_RTT2_FAC_TH_FACT_1/2 hardware multipath
+ * decision thresholds (which: 1 or 2). Debug/tuning knob only.
+ */
+uint8_t nt_ftm_get_fac_th(uint8_t which);
+void    nt_ftm_set_fac_th(uint8_t which, uint8_t val);
 
 #ifdef NT_FN_RTT_DEMO
 /* 
@@ -538,6 +545,16 @@ void nt_rtt_register_notify_callback(void (*callback)(uint64_t dist_cm));
 #define UNASSOC_FTM_MAX_APS             8    // max number of anchor APs
 #define UNASSOC_FTM_SESSION_TIMEOUT_MS  15000 // per-AP FTM session timeout (ms); 15s covers HAL BSS replace CM delay (~9s) + FTM exchange
 
+/*
+ * Round-level robust filter (K x MAD sliding window over the last N rounds'
+ * raw distance_mm per AP). Frame-level RSSI/SNR/fac have no discriminative
+ * power for multipath and were rejected in favor of this: K=3~4, window=7
+ * flags a step-change within 1 round while keeping a low false-positive
+ * rate on stable data.
+ */
+#define UNASSOC_FTM_FILTER_WINDOW  7
+#define UNASSOC_FTM_FILTER_K       4
+
 typedef struct {
     uint8_t  bssid[IEEE80211_ADDR_LEN]; // AP BSSID / MAC address
     uint8_t  channel;                   // 802.11 channel number
@@ -546,9 +563,32 @@ typedef struct {
     uint8_t  valid;                     // 1 = entry populated
 
     uint64_t rtt_100ps;                 // measured RTT in 100 ps units
-    uint64_t distance_mm;               // derived distance in mm
+    uint64_t distance_mm;               // derived distance in mm, stored as int64_t two's-complement bit
+                                         // pattern -- read via (int64_t) cast. Negative values mean the
+                                         // computed distance is < 0 (near AP + calibration/noise), NOT a
+                                         // measurement failure; consumers decide whether to filter them.
     uint8_t  measured;                  // 1 = distance measurement available
 } unassoc_ftm_ap_entry_t;
+
+/*
+ * Round filter history is keyed by BSSID, not by the transient aps[] table
+ * slot -- callers that clear_aps()+add_ap() a single AP per measurement
+ * (e.g. a 3-AP TCP polling loop) reuse aps[0] for every physical AP in
+ * turn, so slot-indexed history would mix unrelated APs' samples into one
+ * ring buffer. This table survives clear_aps()/add_ap() churn; entries are
+ * found/created by BSSID.
+ */
+#define UNASSOC_FTM_HISTORY_MAX_BSSIDS  8
+
+typedef struct {
+    uint8_t  bssid[IEEE80211_ADDR_LEN];
+    uint8_t  valid;
+    int64_t  history_mm[UNASSOC_FTM_FILTER_WINDOW]; // ring buffer of recent raw distance_mm (always raw, never smoothed)
+    uint8_t  history_head;                          // next ring-buffer write index
+    uint8_t  history_count;                         // valid entries so far, caps at UNASSOC_FTM_FILTER_WINDOW
+    int64_t  smoothed_distance_mm;                  // filter output: raw distance_mm, or window median if flagged low_confidence
+    uint8_t  low_confidence;                        // 1 = this round's raw distance_mm deviated > K*MAD from trailing window
+} unassoc_ftm_bssid_history_t;
 
 typedef enum {
     UNASSOC_FTM_STATE_IDLE = 0,
@@ -578,6 +618,7 @@ typedef struct {
     unassoc_ftm_ap_entry_t  aps[UNASSOC_FTM_MAX_APS];
     uint8_t                 ap_count;
     uint8_t                 current_ap_idx;
+    unassoc_ftm_bssid_history_t history[UNASSOC_FTM_HISTORY_MAX_BSSIDS]; // BSSID-keyed, survives clear_aps()/add_ap()
     unassoc_ftm_state_t     state;
     unassoc_ftm_position_t  position;
     unassoc_ftm_done_cb_t   done_cb;
@@ -593,6 +634,8 @@ typedef struct {
     uint8_t  saved_bssid[IEEE80211_ADDR_LEN];
 
     TimerHandle_t session_timer;
+    TimerHandle_t watchdog_timer;
+    uint8_t  current_ap_retry;
 
     /* Case A (not connected): we called nt_hal_bss_add() for a temp BSS;
      * cleared after nt_hal_bss_del() in _restore_bss_ctx(). */
@@ -614,16 +657,17 @@ typedef struct {
 void nt_unassoc_ftm_init(void);
 int  nt_unassoc_ftm_add_ap(const uint8_t *bssid, uint8_t channel,
                             float x_m, float y_m);
-void nt_unassoc_ftm_clear_aps(void);
+int  nt_unassoc_ftm_clear_aps(void);
 int  nt_unassoc_ftm_start(devh_t *dev,
                            uint8_t ftms_per_burst,
                            uint8_t format_and_bw,
                            unassoc_ftm_done_cb_t done_cb,
                            void *ctx);
 void nt_unassoc_ftm_stop(void);
-void nt_unassoc_ftm_on_result(uint64_t distance_mm, uint8_t success);
+void nt_unassoc_ftm_on_result(int64_t distance_mm, uint8_t success);
 const unassoc_ftm_position_t *nt_unassoc_ftm_get_position(void);
 const unassoc_ftm_ap_entry_t *nt_unassoc_ftm_get_ap(uint8_t idx);
+const unassoc_ftm_bssid_history_t *nt_unassoc_ftm_get_history(const uint8_t *bssid);
 
 void nt_unassoc_ftm_session_timeout_cb(TimerHandle_t timer);  // posts WMI msg
 void nt_unassoc_ftm_session_timeout_fn(TimerHandle_t timer, void *data); // WMI task handler

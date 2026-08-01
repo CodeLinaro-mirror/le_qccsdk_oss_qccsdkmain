@@ -538,6 +538,14 @@ typedef struct dev_common_s {
     /*for getting tx power*/
     wlan_tx_power_t power;
     void *p2p_ctx_pool;
+
+#ifdef NT_FN_MODE_SWITCH_FAST_PATH
+    /* Set once this devh_t has been fully initialized; a later AP<->STA
+     * switch can then just relabel devId/ic_opmode instead of a full
+     * del+add DPM/RXP/AP_DEV_STRUCT reinit. AP and STA end up sharing
+     * one MAC address, which is fine since only one role is active at a time. */
+    uint8_t fast_switch_primed;
+#endif
 } dev_common_t;
 
 typedef enum {

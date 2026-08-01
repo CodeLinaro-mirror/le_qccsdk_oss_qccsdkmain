@@ -257,6 +257,10 @@ system Feature Flags,|    |System Feature Flags,|	   |  system Feature Flags,|  
 #define NT_FN_CONCURRENCY
 #endif  // NT_FN_CONCURRENCY
 
+/* flag to enable AP/STA switch fast path (skip full device reinit when
+ * switching back to a mode already primed once) -- default OFF, opt-in only */
+//#define NT_FN_MODE_SWITCH_FAST_PATH
+
 /* Flag to define AP Specific functionality */
 #ifndef NT_CFG_WLAN_AP
 #define NT_CFG_WLAN_AP
@@ -521,7 +525,7 @@ system Feature Flags,|    |System Feature Flags,|	   |  system Feature Flags,|  
 #endif
 
 #ifdef NT_FN_FTM
-//#define NT_FN_RTT_DEMO
+#define NT_FN_RTT_DEMO
 #endif
 
 #ifdef NT_FN_FTM

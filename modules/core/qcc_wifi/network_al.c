@@ -1250,6 +1250,25 @@ void nt_dpm_netif_set_link_up(struct netif *netif)
     return;
 }
 
+#ifdef NT_FN_MODE_SWITCH_FAST_PATH
+/*
+ * fast path AP<->STA switch relabels dev->ic_myaddr but never touches the
+ * netif that was created for it at nt_dpm_add_dev_to_stack() time -- that
+ * netif's hwaddr is only ever set once, in nt_low_level_init(). Call this
+ * right after nt_wlan_init_dev_macaddr() on the fast path so outgoing
+ * frames (e.g. DHCP offers) carry the current mode's source MAC instead of
+ * the stale one, which otherwise fails the source-MAC lookup in
+ * nt_dpm_find_dev() and the send comes back as ERR_CONN.
+ */
+void nt_dpm_sync_netif_hwaddr(device_t *dev)
+{
+    if ((dev == NULL) || (dev->netif == NULL)) {
+        return;
+    }
+    memscpy(dev->netif->hwaddr, NT_MAC_ADDR_SIZE, dev->mac_address, NT_MAC_ADDR_SIZE);
+}
+#endif //NT_FN_MODE_SWITCH_FAST_PATH
+
 #if defined(LWIP)
 
 #elif defined(FREERTOS_TCP_IP)

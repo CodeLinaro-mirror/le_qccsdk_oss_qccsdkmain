@@ -137,4 +137,7 @@ void nt_dpm_netif_set_link_down(struct netif *netif);
 #endif  // NT_FN_RRAM_PERF_BUILD
 void nt_dpm_wait_till_device_wakeup(void);
 bool nt_dpm_macid_connected_chk(struct netif *p_netif, uint8 *mac_addr);
+#ifdef NT_FN_MODE_SWITCH_FAST_PATH
+void nt_dpm_sync_netif_hwaddr(device_t *dev);
+#endif //NT_FN_MODE_SWITCH_FAST_PATH
 #endif /* NETWORK_AL_H_ */
