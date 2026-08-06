@@ -100,6 +100,8 @@ declare_args() {
     CONFIG_MPU_ENABLE=false
     CONFIG_MPU_DEMO=false
 
+    CONFIG_HOSTED_SBL_WAKEUP_PIN_BOOT = false
+
     CONFIG_LIBWIFI_CORE = true
     CONFIG_HTTP_CLIENT = false
     CONFIG_HTTP_CLIENT_DEMO = false

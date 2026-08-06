@@ -104,4 +104,9 @@ source_set("HOSTED_SBL") {
             "FLASH_XIP_SUPPORT",
        ]
    }
+    if (CONFIG_HOSTED_SBL_WAKEUP_PIN_BOOT) {
+       defines += [
+            "HOSTED_SBL_WAKEUP_PIN_BOOT=1",
+       ]
+   }
 }

@@ -24,6 +24,7 @@
 #include "sbl_auth.h"
 #include "safeAPI.h"
 #include "wifi_fw_sys_img_loader_api.h"
+#include "Fermion_seq_hwioreg.h"
 
 /*-------------------------------------------------------------------------
  * Preprocessor Definitions and Constants
@@ -43,6 +44,25 @@ extern void boot_log_show_elf_load(boot_log *log_ptr);
 
 #define SBL_SHARE_VER 1
 #define PART_SIZE     10 /**< part map size */
+
+/*-------------------------------------------------------------------------
+ * Wakeup-pin controlled boot
+ *
+ * The DFU bootloader can skip waiting for a host upgrade command and jump
+ * straight to the application, based on the level of the external wakeup pin
+ * sampled right after power-on:
+ *
+ *   wakeup pin HIGH  => run application immediately
+ *   wakeup pin LOW   => stay in bootloader and wait for host DFU command
+ *
+ * EXT_WAKEUP pin (board pin 21). EXT_WAKEUP_INTR_STAT_RAW (active-low).
+ *
+ * HOSTED_SBL_WAKEUP_PIN_BOOT : off by default; set CONFIG_HOSTED_SBL_WAKEUP_PIN_BOOT=y in the
+ *                     board defconfig/prj.conf to opt in.
+ * ----------------------------------------------------------------------*/
+#ifndef HOSTED_SBL_WAKEUP_PIN_BOOT
+#define HOSTED_SBL_WAKEUP_PIN_BOOT   0
+#endif
 
 // define struct with id and addr
 typedef struct {
@@ -157,6 +177,24 @@ void set_sbl_share(uint8_t img_type, uint32_t bdf_addr, fdt_s *fdt)
 * @param: pointer to the arguments
 * @return: void
 */
+
+#if HOSTED_SBL_WAKEUP_PIN_BOOT
+/*
+* @brief: Sample the level of the dedicated EXT_WAKEUP pin (board pin 21).
+* @return: 1 if the wakeup pin is high, 0 if low.
+*
+* EXT_WAKEUP_INTR_STAT_RAW is active-low with respect to the physical pin.
+*/
+static uint32_t wakeup_pin_is_high(void)
+{
+	uint32_t raw = HWIO_INXF(SEQ_WCSS_PMU_OFFSET,
+	                         NEUTRINO_PMU_PRONTO_LP_FRODO_PMU_AON_LIC_INT_STAT,
+	                         EXT_WAKEUP_INTR_STAT_RAW);
+	// sbl_printf("EXT_WAKEUP raw=%u\r\n", raw);
+	return !raw;
+}
+#endif /* HOSTED_SBL_WAKEUP_PIN_BOOT */
+
 void __attribute__ ((section(".dfu_loader_start")))
 loader_start( void* arg){
 	int err;
@@ -202,6 +240,33 @@ loader_start( void* arg){
 	fdt_get(&fdt);
 	__app_image_bdf_addr = get_bdf_addr(fdt);
 
+#if HOSTED_SBL_WAKEUP_PIN_BOOT
+	if (wakeup_pin_is_high())
+	{
+		/* Wakeup pin HIGH => skip the host-command wait and run the
+		 * application immediately. */
+		sbl_printf("EXT_WAKEUP pin HIGH: boot APP immediately\r\n");
+	}
+	else
+	{
+		/* Wakeup pin LOW => stay in bootloader and wait for the host to
+		 * issue a DFU / upgrade command (original behaviour). */
+		sbl_printf("EXT_WAKEUP pin LOW: wait host CMD\r\n");
+		err = sys_loader();
+		if(err == SBL_FUNC_RESET)
+		{
+			sbl_printf("SBL do reset\r\n");
+			sbl_sw_reset();
+			while(1);
+		}
+		else if(err == SBL_FUNC_SUCCESS)
+		{
+			sbl_printf("HOSTED SBL boot\r\n");
+			//clear the magic
+			clear_dfu_table_hdr();
+		}
+	}
+#else
 	sbl_printf("SBL wait host CMD\r\n");
 	err = sys_loader();
 	if(err == SBL_FUNC_RESET)
@@ -216,6 +281,7 @@ loader_start( void* arg){
                 //clear the magic
                 clear_dfu_table_hdr();
 	}
+#endif /* HOSTED_SBL_WAKEUP_PIN_BOOT */
 	//switch (*(char *)(pbl_share.data.cmd)){
 	switch (*pbl_cmd){
 
