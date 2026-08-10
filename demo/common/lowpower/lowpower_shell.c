@@ -22,6 +22,8 @@
 #include "ip4.h"
 #include "udp.h"
 #include "etharp.h"
+#include "lwip/prot/iana.h"
+#include "lwip/netif.h"
 
 #define TEST_SLP_TYPE_MCU     1
 #define TEST_SLP_TYPE_LIGHT   2
@@ -45,6 +47,9 @@ uint32_t test_sleep_min_time;
 uint32_t udp_whitelist_arr[UDP_WHITELIST_LEN] = {7777, 0, 0, 0};
 
 TimerHandle_t s_timer_handle = NULL;
+static uint8_t arp_keepalive_enabled = 0;
+static volatile uint8_t arp_keepalive_pending = 0;
+static uint8_t arp_keepalive_cb_registered = 0;
 
 static uint32_t bmps_start;
 static nt_osal_timer_handle_t bmps_timer;
@@ -160,33 +165,130 @@ static void bmps_timer_cb(void)
     bmps_timer = NULL;
 }
 
+/* Hand the frame straight to netif->linkoutput (nt_low_level_output) from the
+ * calling thread. nt_low_level_output() walks the chain via ->next and copies
+ * every ->payload/->len into its own dpm buffer before returning, keeping no
+ * reference to the caller's pbuf, so a stack pbuf over a stack frame is enough
+ * and no lwIP allocation or core lock is involved -- which is the point: this
+ * must run to completion inside the caller's context. */
+static void arp_keepalive_send_sync(struct netif *netif)
+{
+    uint8_t frame[SIZEOF_ETH_HDR + SIZEOF_ETHARP_HDR];
+    struct eth_hdr *ethhdr = (struct eth_hdr *)frame;
+    struct etharp_hdr *arphdr = (struct etharp_hdr *)(frame + SIZEOF_ETH_HDR);
+    struct pbuf p;
+
+    memset(frame, 0, sizeof(frame));
+    memset(ethhdr->dest.addr, 0xff, ETH_HWADDR_LEN);
+    memcpy(ethhdr->src.addr, netif->hwaddr, ETH_HWADDR_LEN);
+    ethhdr->type = PP_HTONS(ETHTYPE_ARP);
+
+    arphdr->hwtype = PP_HTONS(LWIP_IANA_HWTYPE_ETHERNET);
+    arphdr->proto = PP_HTONS(ETHTYPE_IP);
+    arphdr->hwlen = ETH_HWADDR_LEN;
+    arphdr->protolen = sizeof(ip4_addr_t);
+    arphdr->opcode = PP_HTONS(ARP_REQUEST);
+    memcpy(arphdr->shwaddr.addr, netif->hwaddr, ETH_HWADDR_LEN);
+    memcpy(&arphdr->sipaddr, netif_ip4_addr(netif), sizeof(ip4_addr_t));
+    memcpy(&arphdr->dipaddr, netif_ip4_gw(netif), sizeof(ip4_addr_t));
+
+    memset(&p, 0, sizeof(p));
+    p.next = NULL;
+    p.payload = frame;
+    p.len = sizeof(frame);
+    p.tot_len = sizeof(frame);
+
+    netif->linkoutput(netif, &p);
+}
+
+/* Runs in the nt_wlan thread from nt_pm_start_all_bg_services(), i.e. after
+ * nt_pm_start_dpm() and the PM=0 null frame. Piggyback the keepalive on this
+ * already-paid-for awake window and send it *synchronously*: deferring to the
+ * tcpip thread (prio 6 < nt_wlan's 7) let nt_wlan run on to nt_pm_stop_dpm()
+ * first, so the frame still landed with dpm_sleep == 1 and aborted BMPS
+ * tops-down (Exit: reason=4) -- which then re-arms via bmps_re_enter_delay
+ * (40 ms) instead of the normal 20 ms idle timer. Sending here keeps
+ * dpm_sleep == 0 for the whole transmit, so nt_notify_top_down_wakeup_required()
+ * never fires. */
+static void arp_keepalive_pwr_evt_cb(uint8_t evt, const void *p_args)
+{
+    struct netif *netif;
+
+    (void)p_args;
+
+    if ((evt != PWR_EVT_WMAC_POST_AWAKE && evt != PWR_EVT_WMAC_SLEEP_ABORT) || !arp_keepalive_pending) {
+        return;
+    }
+    arp_keepalive_pending = 0;
+
+    NETIF_FOREACH(netif)
+    {
+        if ((netif->flags & NETIF_FLAG_ETHARP) && netif_is_up(netif) && netif_is_link_up(netif) &&
+            netif->linkoutput && !ip4_addr_isany_val(*netif_ip4_addr(netif)) &&
+            !ip4_addr_isloopback(netif_ip4_addr(netif)) && !ip4_addr_isany_val(*netif_ip4_gw(netif))) {
+            arp_keepalive_send_sync(netif);
+        }
+    }
+}
+
 static void timer_cb(xTimerHandle xTimer)
 {
-    static int cnt = 0;
-    cnt++;
-    // printf("TICK %d\r\n", cnt);
+    /* The timer service task runs at the highest priority with a 400-word stack,
+     * so never touch the lwIP core here. */
+    (void)xTimer;
+    if (!arp_keepalive_enabled) {
+        return;
+    }
+    /* Only mark the request; the frame is hand-built and pushed straight to
+     * netif->linkoutput from the POST_AWAKE callback, so nothing here depends on
+     * the lwIP core or on whether dpm is currently paused. */
+    arp_keepalive_pending = 1;
 }
 
 static qapi_Status_t bmps_period_awake(uint32_t Parameter_Count, QAPI_Console_Parameter_t *Parameter_List)
 {
     uint32_t period_ms = 1000;
-    if ((Parameter_Count != 1 && Parameter_Count != 2) || !Parameter_List || !Parameter_List[0].Integer_Is_Valid) {
+    if ((Parameter_Count < 1 || Parameter_Count > 3) || !Parameter_List || !Parameter_List[0].Integer_Is_Valid) {
         return QAPI_ERROR_CONSOLE_COMMAND_STATUS_USAGE;
     }
 
-    if (Parameter_Count == 2 && Parameter_List[1].Integer_Is_Valid) {
+    if (Parameter_Count >= 2 && Parameter_List[1].Integer_Is_Valid) {
         period_ms = Parameter_List[1].Integer_Value;
     }
+    if (period_ms < portTICK_PERIOD_MS) {
+        return QAPI_ERROR_CONSOLE_COMMAND_STATUS_USAGE;
+    }
+
+    arp_keepalive_enabled = (Parameter_Count == 3 && Parameter_List[2].Integer_Is_Valid)
+                                ? (Parameter_List[2].Integer_Value ? 1 : 0)
+                                : 0;
+    arp_keepalive_pending = 0;
+
+    if (arp_keepalive_enabled && !arp_keepalive_cb_registered) {
+        qapi_bmps_sleep_wakeup_cb((ps_evt_cb_t)&arp_keepalive_pwr_evt_cb, 1);
+        arp_keepalive_cb_registered = 1;
+    } else if (!arp_keepalive_enabled && arp_keepalive_cb_registered) {
+        /* Give the fpci slot back; FPCI_MAX_REG is only 16. */
+        qapi_bmps_sleep_wakeup_cb((ps_evt_cb_t)&arp_keepalive_pwr_evt_cb, 0);
+        arp_keepalive_cb_registered = 0;
+    }
+
     if (!s_timer_handle) {
         s_timer_handle =
             xTimerCreate("MyTimer", (period_ms / portTICK_PERIOD_MS), 1 /* uxAutoReload */, NULL, timer_cb);
+        if (!s_timer_handle) {
+            return QAPI_ERROR;
+        }
     }
 
     if (Parameter_List[0].Integer_Value) {
-        xTimerStart(s_timer_handle, portMAX_DELAY);
+        /* xTimerChangePeriod also starts the timer. */
+        xTimerChangePeriod(s_timer_handle, (period_ms / portTICK_PERIOD_MS), portMAX_DELAY);
     } else {
         xTimerStop(s_timer_handle, portMAX_DELAY);
     }
+    printf("bmps_period_awake: %s period=%ums arp_keepalive=%u\r\n",
+           Parameter_List[0].Integer_Value ? "on" : "off", period_ms, arp_keepalive_enabled);
     return QAPI_OK;
 }
 static void bmps_callback_exit_timer_cb(void)
@@ -921,7 +1023,8 @@ const QAPI_Console_Command_t lowpower_shell_cmds[] = {
     {bcmc_filter_list, "bcmc_filter_list", "\n\nUsage: bcmc_filter_list -a [1|0] -u [dst udp port] -q\n\n",
      "bcmc_filter_list"},
     {bmps_cb_register, "bmps_cb_regiser", "<1|0>", "register|deregister callback function when pre-sleep/post-awake\n"},
-    {bmps_period_awake, "bmps_period_awake", "<1/0> [period in ms to awake]", "Enable BMPS(DTIM) period awake\n"},
+    {bmps_period_awake, "bmps_period_awake", "<1/0> [period in ms to awake] [send gratuitous ARP:1|0]",
+     "Enable BMPS(DTIM) period awake\n"},
     {bmps_log_enable, "bmps_log_enable", "<1/0>", "Enable BMPS(DTIM) Logs\n"},
     {bmps_infinite_task, "bmps_infinite_task", "<1/0>", "bmps_infinite_task\n"},
     {bmps_power_optimization_enable, "bmps_power_optimization_enable", "<1/0>", "bmps_power_optimization_enable\n"},
