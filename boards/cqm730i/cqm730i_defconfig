@@ -14,3 +14,7 @@ CONFIG_BOARD_QCC730_UART_GPIO_OPTION=1
 #CONFIG_BOARD_QCC730_XPA_AUTO_CTRL_GPIO_OPTION=0
 
 CONFIG_PBL_PREES_RESET_FOR_DTIM=y
+
+# DFU bootloader: boot app immediately if EXT_WAKEUP pin is high at power-on,
+# otherwise wait for host DFU command. Set =y to enable.
+CONFIG_HOSTED_SBL_WAKEUP_PIN_BOOT=n

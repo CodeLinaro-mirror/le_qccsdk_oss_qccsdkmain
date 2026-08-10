@@ -115,3 +115,7 @@ config BOARD_QCC730_GPIO_DEFAULT_PD_STATE
     default 0x1514F0 if BOARD_QCC730_UART_GPIO_OPTION = 1
     default 0x1550F0 if BOARD_QCC730_UART_GPIO_OPTION = 2
     default 0x1554F0 if BOARD_QCC730_UART_GPIO_OPTION = 3
+
+config HOSTED_SBL_WAKEUP_PIN_BOOT
+	bool "HOSTED_SBL: boot app if EXT_WAKEUP pin high at power-on, else wait host DFU cmd"
+	default n
