@@ -478,7 +478,7 @@ def setup_env():
     if path_env:
         os.environ['PATH'] = path_env
 
-    if not os.path.exists("/local/mnt/workspace/au_build_version.txt"):
+    if not os.path.exists("/local/mnt/workspace/lnxbuild/project/au_build_version.txt"):
         print("Not AU build, try to get version from build_version.txt")
         file_path = os.path.join(os.getcwd(), "build_version.txt")
         if os.path.exists(file_path):
@@ -488,7 +488,7 @@ def setup_env():
         else:
             build_id = default_build_id
     else:
-        with open("/local/mnt/workspace/au_build_version.txt", 'r') as file:
+        with open("/local/mnt/workspace/lnxbuild/project/au_build_version.txt", 'r') as file:
             version = file.readline().strip();
             print('au_build_version.txt:{}'.format(version))
             try:
