@@ -259,7 +259,9 @@ system Feature Flags,|    |System Feature Flags,|	   |  system Feature Flags,|  
 
 /* flag to enable AP/STA switch fast path (skip full device reinit when
  * switching back to a mode already primed once) -- default OFF, opt-in only */
+#ifndef NT_FN_MODE_SWITCH_FAST_PATH
 //#define NT_FN_MODE_SWITCH_FAST_PATH
+#endif  // NT_FN_MODE_SWITCH_FAST_PATH
 
 /* Flag to define AP Specific functionality */
 #ifndef NT_CFG_WLAN_AP

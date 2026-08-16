@@ -136,15 +136,15 @@ typedef struct {
 } ap_whitelist_entry_t;
 
 static const ap_whitelist_entry_t g_ap_whitelist[] = {
-    /* HK1 IPQ5018 (54:61): unassoc FTM, bw=9,  offset=29800ps  (cal 0724 home cal-mode single-AP, after IQR filtering: n=26, median=640.0cm, true=193cm; 0723 value 76967 reverted, suspected bad ground-truth distance that day) */
-    {{0x00,0x03,0x7f,0x08,0x54,0x61}, 29800, 9, 0, "rtt-demo-HK-5g", ""},
-    /* HK4 IPQ5018 (56:35): unassoc FTM, bw=9,  offset=31833ps  (cal 0724 home cal-mode single-AP: n=30, median=692.5cm, true=215cm; 0723 value 59867 reverted, HK4/HK2 ground-truth distances suspected swapped that day) */
-    {{0x00,0x03,0x7f,0x08,0x56,0x35}, 31833, 9, 0, "", ""},
-    /* WKK QCN9224:  connected FTM, open, offset=34463ps  (cal 2026-06-22, 1m ref) */
+    /* unassoc FTM, bw=9 override */
+    {{0x00,0x03,0x7f,0x08,0x54,0x61}, 51267, 9, 0, "rtt-demo-HK-5g", ""},
+    /* unassoc FTM, bw=9 override */
+    {{0x00,0x03,0x7f,0x08,0x56,0x35}, 20500, 9, 0, "", ""},
+    /* connected FTM, open auth */
     {{0x00,0x03,0x7f,0x01,0x57,0x04}, 34463, 0, 1, "rtt-demo-5g", "open"},
-    /* HK2 IPQ8074:  unassoc FTM, bw=9,  offset=30600ps  (cal 0724 home cal-mode single-AP, second half after IQR filtering: n=17, median=630.0cm, true=171cm; 0723 value 63933 reverted, HK4/HK2 ground-truth distances suspected swapped that day) */
+    /* unassoc FTM, bw=9 override */
     {{0x00,0x03,0x7f,0x07,0x90,0x13}, 30600, 9, 0, "", ""},
-    /* 2290 bengal: BSSID changes on reboot; ssid used as keyword fallback; offset=126533ps (cal 0708 cal-mode single-AP: n=27, median=2021.0cm, true=123cm; BSSID below is last-seen, SSID fallback is the real match path) */
+    /* BSSID changes on reboot; ssid is the real match path, BSSID is last-seen only */
     {{0xb2,0xaf,0xaa,0x7f,0xf1,0x9c}, 126533, 8, 0, "rtt-demo-2290", "open"},
 };
 #define AP_WHITELIST_CNT ((int)(sizeof(g_ap_whitelist)/sizeof(g_ap_whitelist[0])))
@@ -284,6 +284,7 @@ static int64_t g_last_rtt_distance_mm = 0;
 static int g_rtt_status = -1; /* 0 = Success, -1 = Fail */
 QCLI_Group_Handle_t qcli_rtt_group;
 
+#ifdef NT_FN_FTM
 /* Demo-side config cache (default) */
 static usr_ftm g_cfg = {
     .ftm_mode = FTM_INITIATOR,
@@ -298,6 +299,7 @@ static usr_ftm g_cfg = {
     .cal_val = 0,
     .format_and_bw = 0,
 };
+#endif // NT_FN_FTM
 #ifdef NT_FN_RTT_DEMO
 extern uint32_t g_ap_offset;
 extern qapi_Status_t wmi_disconnect(void);
@@ -417,6 +419,7 @@ static int wmi_send_cmd(uint16_t cmd_id, void *data, uint16_t len)
     return 0;
 }
 
+#ifdef NT_FN_FTM
 static QCLI_Command_Status_t cmd_RTT_Cfg(uint32_t Parameter_Count, QCLI_Parameter_t *Parameter_List)
 {
     /* Example: rtt_cfg ftms=8 delta=20 asap=1 bw=0 cal=0x0 */
@@ -490,7 +493,9 @@ static QCLI_Command_Status_t cmd_RTT_Status(uint32_t Parameter_Count, QCLI_Param
 
     return QCLI_STATUS_SUCCESS_E;
 }
+#endif // NT_FN_FTM
 
+#ifdef NT_FN_FTM
 QCLI_Command_Status_t cmd_set_rtt_base_delay(uint32_t Parameter_Count, QCLI_Parameter_t *Parameter_List) {
     if (Parameter_Count < 1) {
         printf("Usage: set_base_delay <ps|cal|clr>\n"
@@ -602,6 +607,7 @@ QCLI_Command_Status_t cmd_set_fac_ctrl(uint32_t Parameter_Count, QCLI_Parameter_
            old_val & 0x1, (old_val & 0x2) ? 1 : 0);
     return QCLI_STATUS_SUCCESS_E;
 }
+#endif // NT_FN_FTM
 
 #ifdef NT_FN_RTT_DEMO
 /*
@@ -719,13 +725,24 @@ static void _range_done_cb(const unassoc_ftm_position_t *pos, void *ctx)
     (void)ctx;
     const unassoc_ftm_ap_entry_t *ap = nt_unassoc_ftm_get_ap(0);
     if (ap && ap->measured) {
+        const ap_whitelist_entry_t *wl = ap_whitelist_lookup(ap->bssid);
         int32_t dist_mm  = (int32_t)(int64_t)ap->distance_mm;
-        dist_mm = ap_whitelist_apply_cal(ap_whitelist_lookup(ap->bssid), dist_mm);
+        dist_mm = ap_whitelist_apply_cal(wl, dist_mm);
         int32_t dist_cm  = dist_mm / 10;
         int32_t dist_int = dist_cm / 100;
         int32_t dist_dec = abs(dist_cm % 100);
         printf("\r\n[RANGE] Distance: %d.%02d m  (%d mm)\r\n",
                dist_int, dist_dec, dist_mm);
+        /* Same BSSID-keyed K*MAD round history the SAP demo path reads;
+         * repeated rtt_range calls against the same BSSID accumulate into
+         * the same window (clear_aps() does not reset it), so this becomes
+         * meaningful after a few consecutive calls. */
+        const unassoc_ftm_bssid_history_t *hist = nt_unassoc_ftm_get_history(ap->bssid);
+        if (hist) {
+            int32_t smoothed_mm = ap_whitelist_apply_cal(wl, (int32_t)hist->smoothed_distance_mm);
+            printf("[RANGE] Round filter: smoothed_mm=%d low_conf=%d (window=%u samples)\r\n",
+                   smoothed_mm, hist->low_confidence, hist->history_count);
+        }
     } else {
         printf("\r\n[RANGE] Measurement failed (AP did not respond or timed out)\r\n");
         printf("[RANGE] Possible causes:\r\n");
@@ -1135,6 +1152,11 @@ static QCLI_Command_Status_t cmd_rtt_bench(uint32_t Parameter_Count,
 
     static int32_t dist_mm[RTT_BENCH_MAX_APS][RTT_BENCH_MAX_ROUNDS];
     static uint8_t dist_ok[RTT_BENCH_MAX_APS][RTT_BENCH_MAX_ROUNDS];
+    /* Same BSSID-keyed K*MAD round history rtt_range/sap_demo read; recorded
+     * alongside the raw value so the summary can show whether the round
+     * filter actually improves this AP's mean/std over the raw numbers. */
+    static int32_t smoothed_mm[RTT_BENCH_MAX_APS][RTT_BENCH_MAX_ROUNDS];
+    static uint8_t low_conf[RTT_BENCH_MAX_APS][RTT_BENCH_MAX_ROUNDS];
 
     /* Every AP after the first gets a 500ms settle gap for free from the
      * previous iteration's sleep below; give the very first AP the same
@@ -1182,8 +1204,21 @@ static QCLI_Command_Status_t cmd_rtt_bench(uint32_t Parameter_Count,
             dist_mm[ai][r] = d;
             dist_ok[ai][r] = ok;
 
+            int32_t sd = d;
+            uint8_t lc = 0;
+            if (ok) {
+                const unassoc_ftm_bssid_history_t *hist = nt_unassoc_ftm_get_history(wl->bssid);
+                if (hist) {
+                    sd = ap_whitelist_apply_cal(wl, (int32_t)hist->smoothed_distance_mm);
+                    lc = hist->low_confidence;
+                }
+            }
+            smoothed_mm[ai][r] = sd;
+            low_conf[ai][r]    = lc;
+
             int n = ok
-                ? snprintf(line + lpos, sizeof(line) - lpos, " idx%d=%dcm", bench_ap_idx[ai], (int)(d / 10))
+                ? snprintf(line + lpos, sizeof(line) - lpos, " idx%d=%dcm(sm=%dcm%s)",
+                           bench_ap_idx[ai], (int)(d / 10), (int)(sd / 10), lc ? ",lc" : "")
                 : snprintf(line + lpos, sizeof(line) - lpos, " idx%d=fail", bench_ap_idx[ai]);
             if (n > 0) lpos += n;
 
@@ -1197,10 +1232,15 @@ static QCLI_Command_Status_t cmd_rtt_bench(uint32_t Parameter_Count,
     printf("rtt_bench: ===== summary (mode=%d rounds=%d) =====\r\n", mode, rounds);
     for (int ai = 0; ai < bench_ap_cnt; ai++) {
         int32_t vals[RTT_BENCH_MAX_ROUNDS];
-        int n = 0, fail = 0;
+        int32_t svals[RTT_BENCH_MAX_ROUNDS];
+        int n = 0, fail = 0, lc_cnt = 0;
         for (int r = 0; r < rounds; r++) {
-            if (dist_ok[ai][r]) vals[n++] = dist_mm[ai][r];
-            else fail++;
+            if (dist_ok[ai][r]) {
+                vals[n]  = dist_mm[ai][r];
+                svals[n] = smoothed_mm[ai][r];
+                if (low_conf[ai][r]) lc_cnt++;
+                n++;
+            } else fail++;
         }
         if (n == 0) {
             printf("rtt_bench: idx=%d n=0 fail=%d (all rounds failed)\r\n", bench_ap_idx[ai], fail);
@@ -1212,6 +1252,12 @@ static QCLI_Command_Status_t cmd_rtt_bench(uint32_t Parameter_Count,
             while (j >= 0 && vals[j] > key) { vals[j + 1] = vals[j]; j--; }
             vals[j + 1] = key;
         }
+        for (int i = 1; i < n; i++) {
+            int32_t key = svals[i];
+            int j = i - 1;
+            while (j >= 0 && svals[j] > key) { svals[j + 1] = svals[j]; j--; }
+            svals[j + 1] = key;
+        }
         int32_t median = (n % 2) ? vals[n / 2] : (vals[n / 2 - 1] + vals[n / 2]) / 2;
         double sum = 0;
         for (int i = 0; i < n; i++) sum += vals[i];
@@ -1219,8 +1265,19 @@ static QCLI_Command_Status_t cmd_rtt_bench(uint32_t Parameter_Count,
         double var = 0;
         for (int i = 0; i < n; i++) { double diff = vals[i] - mean; var += diff * diff; }
         double std = (n > 1) ? sqrt(var / (n - 1)) : 0;
-        printf("rtt_bench: idx=%d n=%d fail=%d mean=%dcm median=%dcm std=%dcm\r\n",
+
+        int32_t smedian = (n % 2) ? svals[n / 2] : (svals[n / 2 - 1] + svals[n / 2]) / 2;
+        double ssum = 0;
+        for (int i = 0; i < n; i++) ssum += svals[i];
+        double smean = ssum / n;
+        double svar = 0;
+        for (int i = 0; i < n; i++) { double diff = svals[i] - smean; svar += diff * diff; }
+        double sstd = (n > 1) ? sqrt(svar / (n - 1)) : 0;
+
+        printf("rtt_bench: idx=%d n=%d fail=%d raw: mean=%dcm median=%dcm std=%dcm\r\n",
                bench_ap_idx[ai], n, fail, (int)(mean / 10), (int)(median / 10), (int)(std / 10));
+        printf("rtt_bench: idx=%d n=%d fail=%d kmad: mean=%dcm median=%dcm std=%dcm low_conf=%d/%d\r\n",
+               bench_ap_idx[ai], n, fail, (int)(smean / 10), (int)(smedian / 10), (int)(sstd / 10), lc_cnt, n);
     }
 
     return QCLI_STATUS_SUCCESS_E;
@@ -2362,7 +2419,9 @@ static QCLI_Command_Status_t cmd_rtt_ap_test_stop(uint32_t Parameter_Count,
  *                             <ap_ssid> <ap_password|open> [channel] [port] [batch]
  *         rtt_sap_demo_stop
  * ========================================================================== */
+#ifdef NT_FN_RTT_DEMO
 #define NT_FN_RTT_SAP_DEMO
+#endif
 
 #ifdef NT_FN_RTT_SAP_DEMO
 
@@ -2381,7 +2440,7 @@ static char           g_sap_demo_pass[64]    = {0};
 static int            g_sap_demo_ap_indices[SAP_DEMO_MAX_APS];
 /* SSID actually seen in the negotiate-phase scan for each confirmed idx
  * (parallel to g_sap_demo_ap_indices) -- the whitelist's own ssid field is
- * often blank/stale (e.g. HK2), so ftm_result must not fall back to it. */
+ * often blank/stale for some APs, so ftm_result must not fall back to it. */
 static char           g_sap_demo_ap_ssids[SAP_DEMO_MAX_APS][33];
 static int            g_sap_demo_ap_cnt      = 0;
 static int            g_sap_demo_cycles      = 0;   /* 0 = run forever */
@@ -2394,7 +2453,19 @@ static int             g_sap_demo_batch       = 1;   /* station rounds per AP-mo
  * against (set by cmd_rtt_sap_demo_start's <ap_idx_list>; empty = all). */
 static int            g_sap_demo_whitelist_range[SAP_DEMO_MAX_APS];
 static int            g_sap_demo_whitelist_range_cnt = 0;
-#define SAP_DEMO_NEGOTIATE_RECV_TIMEOUT_SEC 60
+/* Was 60 - too tight against sap_demo_offer_candidates' AP-selection UI flow:
+ * a reconnect+repush on timeout wipes the App's in-progress checkbox
+ * selection (see MainViewModel SapCandidates handler), so a timeout firing
+ * mid-selection just restarts the same race forever. 120s gives enough
+ * margin to tap "全选"/"获取定位" before the connection gets recycled. */
+#define SAP_DEMO_NEGOTIATE_RECV_TIMEOUT_SEC 120
+
+/* How often sap_demo_idle_wait_command sends a 1-byte heartbeat while
+ * waiting for a command. Must stay well under the App's own client-side
+ * read timeout (RttRepository.READ_TIMEOUT_MS = 150s) so a user who just
+ * hasn't tapped anything yet never trips the App's timeout and gets
+ * reconnect-churned for no reason. */
+#define SAP_DEMO_IDLE_HEARTBEAT_SEC 20
 
 /* One whitelist-matched scan hit: whitelist index + the SSID actually
  * broadcast by that BSSID in this scan (not the whitelist's stored SSID). */
@@ -2410,6 +2481,7 @@ typedef enum {
     SAP_IDLE_CMD_LOCATE_ONCE,
     SAP_IDLE_CMD_RESCAN,
     SAP_IDLE_CMD_START_CYCLE,
+    SAP_IDLE_CMD_STOP_CYCLE,
 } sap_demo_idle_cmd_t;
 
 /* Switch device 0 to SoftAP mode with the demo's ssid/password/channel,
@@ -2480,11 +2552,22 @@ static int sap_demo_switch_to_ap(void)
     }
     printf(TCP_REPORT_TAG "sap_demo: AP up, ssid=%s channel=%d\r\n", g_sap_demo_ssid, g_sap_demo_channel);
 
+    /* Poll for the AP netif instead of a fixed sleep: nt_dpm_add_dev_to_stack()
+     * creates it synchronously inside WMI command processing, so it is often
+     * ready well before 3000ms; cap the wait at the old fixed value so worst
+     * case behavior is unchanged. */
     extern uint8_t nt_get_netifidx_by_devmode(uint8_t devid);
-    qurt_thread_sleep(3000);
-    printf(TCP_REPORT_TAG "sap_demo: AP settle delay done, looking up netif\r\n");
-    struct netif *nif = netif_get_by_index(nt_get_netifidx_by_devmode(AP_DEVICE));
-    printf(TCP_REPORT_TAG "sap_demo: AP netif lookup done, nif=%p\r\n", (void *)nif);
+    struct netif *nif = NULL;
+    int netif_wait_ms = 0;
+    while (netif_wait_ms < 3000) {
+        nif = netif_get_by_index(nt_get_netifidx_by_devmode(AP_DEVICE));
+        if (nif) {
+            break;
+        }
+        qurt_thread_sleep(100);
+        netif_wait_ms += 100;
+    }
+    printf(TCP_REPORT_TAG "sap_demo: AP netif poll done after %dms, nif=%p\r\n", netif_wait_ms, (void *)nif);
     if (nif) {
         ip4_addr_t ap_ip, ap_nm, ap_gw;
         IP4_ADDR(&ap_ip, 192, 168, 0, 1);
@@ -2496,6 +2579,9 @@ static int sap_demo_switch_to_ap(void)
             printf(TCP_REPORT_TAG "sap_demo: DHCP server start failed\r\n");
         } else {
             printf(TCP_REPORT_TAG "sap_demo: DHCP server start success\r\n");
+            /* AP is up and DHCP is serving -- this is the point at which a
+             * client can join the SoftAP SSID and expect to get an IP. */
+            printf(TCP_REPORT_TAG "sap_demo: SAP ready, App may connect to SSID now\r\n");
         }
     } else {
         printf(TCP_REPORT_TAG "sap_demo: no AP netif found for DHCP server\r\n");
@@ -2631,7 +2717,11 @@ static int sap_demo_do_ranging_round(char results[][SAP_DEMO_RESULT_LINE_LEN], i
                  st,
                  wl->bssid[0], wl->bssid[1], wl->bssid[2],
                  wl->bssid[3], wl->bssid[4], wl->bssid[5],
-                 report_ssid, dist,
+                 /* push the K*MAD round-filtered distance instead of the raw
+                  * reading, so the App sees the same de-outliered value that
+                  * gets logged locally (smoothed_dist == dist when the round
+                  * filter has no window yet or the sample wasn't flagged). */
+                 report_ssid, smoothed_dist,
                  (int)g_sap_demo_ftms, st == 0 ? (int)g_sap_demo_ftms : 0,
                  (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS),
                  batch_seq, batch_size);
@@ -2643,9 +2733,14 @@ static int sap_demo_do_ranging_round(char results[][SAP_DEMO_RESULT_LINE_LEN], i
 }
 
 /* Accept one client on g_sap_demo_listen_sock (with timeout) and push all
- * result lines to it, then close. Returns 1 if a client was served. */
-static int sap_demo_push_results(int listen_sock, char results[][SAP_DEMO_RESULT_LINE_LEN], int result_cnt)
+ * result lines to it, then close. Returns 1 if a client was served, 0
+ * otherwise; if the client sent "sap_stop_cycle" during the post-push drain,
+ * *out_cmd is set so SAP_DEMO_STATE_CYCLE can break out instead of looping
+ * forever (the App has no other way to interrupt a running cycle). */
+static int sap_demo_push_results(int listen_sock, char results[][SAP_DEMO_RESULT_LINE_LEN], int result_cnt,
+                                  sap_demo_idle_cmd_t *out_cmd)
 {
+    if (out_cmd) *out_cmd = SAP_IDLE_CMD_NONE;
     struct timeval tv = {.tv_sec = SAP_DEMO_ACCEPT_TIMEOUT_SEC, .tv_usec = 0};
     fd_set rset;
     FD_ZERO(&rset);
@@ -2680,19 +2775,45 @@ static int sap_demo_push_results(int listen_sock, char results[][SAP_DEMO_RESULT
     {
         /* SO_RCVTIMEO on this lwIP stack is opportunistic, not a hard
          * deadline (observed hanging 12+ minutes despite a 2s timeout).
-         * select() with a wall-clock deadline guarantees bounded exit. */
-        char drain[32];
+         * select() with a wall-clock deadline guarantees bounded exit.
+         *
+         * This drain exists so the local send buffer is flushed before the
+         * caller deauths the client, not to wait for the peer's FIN (the
+         * phone app was observed to almost never close its side after
+         * receiving SHUT_WR, so a long deadline here is nearly always a
+         * full timeout, not an early exit). 800ms is a generous margin for
+         * a few hundred bytes of JSON to clear a local AP link.
+         *
+         * The App's only way to interrupt an ongoing CYCLE is to send
+         * "sap_stop_cycle" into this same drain window (there is no other
+         * command channel while the device is mid-cycle), so bytes received
+         * here are checked against that one command instead of being
+         * unconditionally discarded. */
+        static char rx_buf[32];
+        int rx_len = 0;
         int n = 0;
-        TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(5000);
+        TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(800);
         while ((int32_t)(deadline - xTaskGetTickCount()) > 0) {
             fd_set drset;
             FD_ZERO(&drset);
             FD_SET(client_sock, &drset);
-            struct timeval sel_tv = {.tv_sec = 1, .tv_usec = 0};
+            struct timeval sel_tv = {.tv_sec = 0, .tv_usec = 100000};
             int dsel = select(client_sock + 1, &drset, NULL, NULL, &sel_tv);
             if (dsel <= 0) continue;
+            char drain[32];
             n = recv(client_sock, drain, sizeof(drain), 0);
             if (n <= 0) break;
+            if (out_cmd && rx_len < (int)sizeof(rx_buf) - 1) {
+                int copy = n;
+                if (copy > (int)sizeof(rx_buf) - 1 - rx_len) copy = (int)sizeof(rx_buf) - 1 - rx_len;
+                memcpy(rx_buf + rx_len, drain, copy);
+                rx_len += copy;
+                rx_buf[rx_len] = 0;
+                if (strstr(rx_buf, "sap_stop_cycle") != NULL) {
+                    printf(TCP_REPORT_TAG "sap_demo: stop-cycle requested during drain\r\n");
+                    *out_cmd = SAP_IDLE_CMD_STOP_CYCLE;
+                }
+            }
         }
         printf(TCP_REPORT_TAG "sap_demo: drain loop exited (last recv=%d)\r\n", n);
     }
@@ -2753,7 +2874,10 @@ static int sap_demo_scan_candidates(sap_demo_candidate_t *out, int max_out)
 /* Push the candidate list to the App and wait for it to either request a
  * rescan ("sap_rescan") or confirm a subset ({"cmd":"sap_confirm","idx":[..]}).
  * On confirm, fills g_sap_demo_ap_indices/g_sap_demo_ap_cnt and returns 1.
- * On rescan request or recv timeout/EOF, returns 0 (caller should loop). */
+ * On explicit rescan request, returns -1 (caller should tear down AP and
+ * rescan). On accept timeout / recv timeout / client disconnect without a
+ * decision, returns 0 (caller should keep the AP up and just re-listen -
+ * the candidate list didn't change, so there's no reason to cycle STA/AP). */
 static int sap_demo_offer_candidates(int listen_sock, const sap_demo_candidate_t *cand, int cand_cnt)
 {
     struct timeval tv = {.tv_sec = SAP_DEMO_ACCEPT_TIMEOUT_SEC, .tv_usec = 0};
@@ -2762,7 +2886,7 @@ static int sap_demo_offer_candidates(int listen_sock, const sap_demo_candidate_t
     FD_SET(listen_sock, &rset);
     int sel = select(listen_sock + 1, &rset, NULL, NULL, &tv);
     if (sel <= 0) {
-        printf(TCP_REPORT_TAG "sap_demo: no client connected within %ds for negotiate\r\n",
+        printf(TCP_REPORT_TAG "sap_demo: no client connected within %ds, keep AP up and re-listen\r\n",
                SAP_DEMO_ACCEPT_TIMEOUT_SEC);
         return 0;
     }
@@ -2798,8 +2922,11 @@ static int sap_demo_offer_candidates(int listen_sock, const sap_demo_candidate_t
     }
     printf(TCP_REPORT_TAG "sap_demo: pushed %d candidate(s), waiting for App decision\r\n", cand_cnt);
 
-    struct timeval rx_tv = {.tv_sec = SAP_DEMO_NEGOTIATE_RECV_TIMEOUT_SEC, .tv_usec = 0};
-    setsockopt(client_sock, SOL_SOCKET, SO_RCVTIMEO, &rx_tv, sizeof(rx_tv));
+    /* SO_RCVTIMEO on this lwIP stack is opportunistic, not a hard deadline
+     * (see sap_demo_push_results' drain loop comment - observed hanging
+     * 12+ minutes despite a short timeout). select() with a wall-clock
+     * deadline guarantees this negotiate wait can't hang past its budget. */
+    TickType_t negotiate_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(SAP_DEMO_NEGOTIATE_RECV_TIMEOUT_SEC * 1000);
 
     static char rx_buf[512];
     int confirmed = 0;
@@ -2808,6 +2935,13 @@ static int sap_demo_offer_candidates(int listen_sock, const sap_demo_candidate_t
         int total = 0;
         int broken = 0;
         while (total < (int)sizeof(rx_buf) - 1) {
+            if ((int32_t)(negotiate_deadline - xTaskGetTickCount()) <= 0) { broken = 1; break; }
+            fd_set rrset;
+            FD_ZERO(&rrset);
+            FD_SET(client_sock, &rrset);
+            struct timeval sel_tv = {.tv_sec = 0, .tv_usec = 200000};
+            int rsel = select(client_sock + 1, &rrset, NULL, NULL, &sel_tv);
+            if (rsel <= 0) continue;
             int n = recv(client_sock, rx_buf + total, 1, 0);
             if (n == 0) { broken = 1; break; }
             if (n < 0) { broken = 1; break; }
@@ -2819,7 +2953,8 @@ static int sap_demo_offer_candidates(int listen_sock, const sap_demo_candidate_t
         printf(TCP_REPORT_TAG "sap_demo: negotiate recv: %s\r\n", rx_buf);
 
         if (strcmp(rx_buf, "sap_rescan") == 0) {
-            break; /* confirmed stays 0 -> caller rescans */
+            confirmed = -1; /* explicit rescan request -> caller tears down AP */
+            break;
         } else if (strstr(rx_buf, "\"sap_confirm\"") != NULL) {
             int idx_list[SAP_DEMO_MAX_APS];
             int idx_cnt = 0;
@@ -2859,8 +2994,11 @@ static int sap_demo_offer_candidates(int listen_sock, const sap_demo_candidate_t
 
 /* Runs before the ranging loop starts: scan+whitelist match -> bring up
  * SoftAP -> push candidate list -> wait for App to confirm (or rescan).
- * Loops (rescan) until confirmed or g_sap_demo_stop. Leaves the device in
- * station mode when it returns 1 (confirmed), ready for the ranging loop. */
+ * Stays in AP mode across repeated accept-timeouts / unconfirmed clients -
+ * the candidate list doesn't change between attempts, so there's no reason
+ * to tear the AP down and go rescan in station mode unless the App itself
+ * asks for "sap_rescan". Leaves the device in station mode when it returns
+ * 1 (confirmed), ready for the ranging loop. */
 static int sap_demo_negotiate_ap_list(void)
 {
     while (!g_sap_demo_stop) {
@@ -2890,21 +3028,28 @@ static int sap_demo_negotiate_ap_list(void)
         int bind_ret = bind(listen_sock, (struct sockaddr *)&addr, sizeof(addr));
         int listen_ret = (bind_ret == 0) ? listen(listen_sock, 2) : -1;
 
-        int confirmed = 0;
-        if (bind_ret == 0 && listen_ret == 0) {
-            g_sap_demo_listen_sock = listen_sock;
-            confirmed = sap_demo_offer_candidates(listen_sock, cand, cand_cnt);
-        } else {
+        if (bind_ret != 0 || listen_ret != 0) {
             printf(TCP_REPORT_TAG "sap_demo: negotiate bind/listen failed on port %u\r\n", g_sap_demo_port);
+            closesocket(listen_sock);
+            sap_demo_switch_to_station();
+            qurt_thread_sleep(g_sap_demo_interval_ms);
+            continue;
+        }
+
+        g_sap_demo_listen_sock = listen_sock;
+        int confirmed = 0;
+        while (!g_sap_demo_stop) {
+            confirmed = sap_demo_offer_candidates(listen_sock, cand, cand_cnt);
+            if (confirmed != 0) break; /* 1 = confirmed, -1 = explicit rescan */
         }
         g_sap_demo_listen_sock = -1;
         closesocket(listen_sock);
 
         sap_demo_switch_to_station();
 
-        if (confirmed) return 1;
+        if (confirmed == 1) return 1;
         if (g_sap_demo_stop) return 0;
-        printf(TCP_REPORT_TAG "sap_demo: negotiate not confirmed, rescanning...\r\n");
+        printf(TCP_REPORT_TAG "sap_demo: negotiate rescan requested, rescanning...\r\n");
     }
     return 0;
 }
@@ -2912,17 +3057,19 @@ static int sap_demo_negotiate_ap_list(void)
 /* Bring up AP mode and push result lines to the first client that connects
  * within SAP_DEMO_ACCEPT_TIMEOUT_SEC (or skip the push on timeout/bind
  * failure). Device is left in AP mode either way; caller decides what to do
- * next (park in AP mode, or switch back to station for another round). */
-static void sap_demo_switch_ap_and_push(char results[][SAP_DEMO_RESULT_LINE_LEN], int result_cnt)
+ * next (park in AP mode, or switch back to station for another round).
+ * Returns SAP_IDLE_CMD_STOP_CYCLE if the client asked to stop during the
+ * push's drain window, SAP_IDLE_CMD_NONE otherwise. */
+static sap_demo_idle_cmd_t sap_demo_switch_ap_and_push(char results[][SAP_DEMO_RESULT_LINE_LEN], int result_cnt)
 {
-    if (sap_demo_switch_to_ap() != 0) return;
+    if (sap_demo_switch_to_ap() != 0) return SAP_IDLE_CMD_NONE;
 
     printf(TCP_REPORT_TAG "sap_demo: opening listen socket\r\n");
     int listen_sock = socket(AF_INET, SOCK_STREAM, 0);
     printf(TCP_REPORT_TAG "sap_demo: socket() = %d\r\n", listen_sock);
     if (listen_sock < 0) {
         printf(TCP_REPORT_TAG "sap_demo: socket() failed\r\n");
-        return;
+        return SAP_IDLE_CMD_NONE;
     }
     /* Without this, a prior socket lingering in TIME_WAIT on this port makes
      * bind() fail on subsequent rounds. */
@@ -2938,24 +3085,27 @@ static void sap_demo_switch_ap_and_push(char results[][SAP_DEMO_RESULT_LINE_LEN]
     printf(TCP_REPORT_TAG "sap_demo: bind() = %d\r\n", bind_ret);
     int listen_ret = (bind_ret == 0) ? listen(listen_sock, 2) : -1;
     printf(TCP_REPORT_TAG "sap_demo: listen() = %d\r\n", listen_ret);
+    sap_demo_idle_cmd_t cmd = SAP_IDLE_CMD_NONE;
     if (bind_ret == 0 && listen_ret == 0) {
         g_sap_demo_listen_sock = listen_sock;
-        sap_demo_push_results(listen_sock, results, result_cnt);
+        sap_demo_push_results(listen_sock, results, result_cnt, &cmd);
     } else {
         printf(TCP_REPORT_TAG "sap_demo: bind/listen failed on port %u\r\n", g_sap_demo_port);
     }
     g_sap_demo_listen_sock = -1;
     closesocket(listen_sock);
     printf(TCP_REPORT_TAG "sap_demo: listen socket closed\r\n");
+    return cmd;
 }
 
 /* Parked in AP mode waiting for the App to ask for something (device does
  * NOT touch station mode until a command arrives -- that's the whole point:
  * the App controls exactly when the radio disrupts its AP link). Opens a
- * listen socket, accepts one client, and waits (long timeout, same budget as
- * the negotiate phase) for a single command line. Returns the parsed
- * command; SAP_IDLE_CMD_NONE on timeout, disconnect, or g_sap_demo_stop --
- * caller just loops back into idle in that case. */
+ * listen socket, accepts one client, and waits indefinitely (no overall
+ * deadline -- see SAP_DEMO_IDLE_HEARTBEAT_SEC) for a single command line.
+ * Returns the parsed command; SAP_IDLE_CMD_NONE on accept timeout,
+ * disconnect, or g_sap_demo_stop -- caller just loops back into idle in
+ * that case. */
 static sap_demo_idle_cmd_t sap_demo_idle_wait_command(void)
 {
     int listen_sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -2993,9 +3143,16 @@ static sap_demo_idle_cmd_t sap_demo_idle_wait_command(void)
     closesocket(listen_sock);
     if (client_sock < 0) return SAP_IDLE_CMD_NONE;
 
-    struct timeval rx_tv = {.tv_sec = SAP_DEMO_NEGOTIATE_RECV_TIMEOUT_SEC, .tv_usec = 0};
-    setsockopt(client_sock, SOL_SOCKET, SO_RCVTIMEO, &rx_tv, sizeof(rx_tv));
-
+    /* No SO_RCVTIMEO here -- it's opportunistic on this lwIP stack, not a
+     * hard deadline (see sap_demo_push_results' drain loop comment --
+     * observed hanging 12+ minutes despite a short timeout). select() with
+     * a bounded per-tick wait guarantees this loop can always notice
+     * g_sap_demo_stop and a dead peer. The user may sit on this screen for
+     * a long time without tapping anything, so there's no overall give-up
+     * deadline here (unlike the negotiate wait) -- as long as the
+     * connection is genuinely alive we keep waiting for a real command,
+     * and prove liveness to the App with a periodic 1-byte heartbeat so
+     * its own client-side read timeout never fires while just idling. */
     static char rx_buf[512];
     sap_demo_idle_cmd_t cmd = SAP_IDLE_CMD_NONE;
     while (!g_sap_demo_stop) {
@@ -3003,6 +3160,16 @@ static sap_demo_idle_cmd_t sap_demo_idle_wait_command(void)
         int total = 0;
         int broken = 0;
         while (total < (int)sizeof(rx_buf) - 1) {
+            fd_set rrset;
+            FD_ZERO(&rrset);
+            FD_SET(client_sock, &rrset);
+            struct timeval sel_tv = {.tv_sec = SAP_DEMO_IDLE_HEARTBEAT_SEC, .tv_usec = 0};
+            int rsel = select(client_sock + 1, &rrset, NULL, NULL, &sel_tv);
+            if (rsel == 0) {
+                if (send(client_sock, "\n", 1, 0) <= 0) { broken = 1; break; }
+                continue;
+            }
+            if (rsel < 0) { broken = 1; break; }
             int n = recv(client_sock, rx_buf + total, 1, 0);
             if (n <= 0) { broken = 1; break; }
             if (rx_buf[total] == '\n') { rx_buf[total] = 0; break; }
@@ -3125,10 +3292,17 @@ static void sap_demo_task_fn(void *param)
                  * station-mode set achieves (a full WLAN disable/enable cycle
                  * also works but corrupts the heap when repeated). */
                 sap_demo_switch_to_station();
-                sap_demo_switch_ap_and_push(results, result_cnt);
+                sap_demo_idle_cmd_t push_cmd = sap_demo_switch_ap_and_push(results, result_cnt);
 
                 printf(TCP_REPORT_TAG "sap_demo: switching back to station\r\n");
                 sap_demo_switch_to_station();
+
+                if (push_cmd == SAP_IDLE_CMD_STOP_CYCLE) {
+                    printf(TCP_REPORT_TAG "sap_demo: stop-cycle acknowledged, returning to idle\r\n");
+                    sap_demo_switch_to_ap();
+                    state = SAP_DEMO_STATE_IDLE;
+                    break;
+                }
 
                 if (g_sap_demo_stop || (g_sap_demo_cycles > 0 && cycle >= g_sap_demo_cycles)) {
                     state = SAP_DEMO_STATE_EXIT;
@@ -3256,12 +3430,16 @@ static QCLI_Command_Status_t cmd_rtt_sap_demo_stop(uint32_t Parameter_Count,
 
 const QCLI_Command_t rtt_cmd_list[] =
 {
+#ifdef NT_FN_FTM
     {cmd_RTT_Cfg,   "rtt_cfg",   "[ftms=N] [delta=N] [asap=0|1] [bw=N] [dur=N] [period=N] [cal=HEX]", "Configure RTT/FTM"},
     {cmd_RTT_Start, "rtt_start", "<mac_addr> [count]", "Start RTT/FTM measurement"},
     {cmd_RTT_Status,"rtt_status","", "Show RTT status"},
+#endif // NT_FN_FTM
+#ifdef NT_FN_FTM
     { cmd_set_rtt_base_delay, "set_base_delay", "<ps|cal|clr>", "Set offset: ps=value(skip whitelist), cal=0ps(calibration), clr=restore whitelist"},
     { cmd_set_fac_th, "set_fac_th", "<1|2> [value|default]", "Get/set RACTL FAC_TH_FACT_1/2 threshold (0-63)"},
     { cmd_set_fac_ctrl, "set_fac_ctrl", "[ep=0|1] [amp=0|1] [default]", "Get/set RACTL FAC_CTRL EARLY_PEAK/AMP_CORRECT bits"},
+#endif // NT_FN_FTM
 #ifdef NT_FN_RTT_DEMO
     {cmd_rtt_ap_add,    "rtt_ap_add",    "<bssid> <channel> <x_m> <y_m>",  "Add anchor AP for positioning"},
     {cmd_rtt_ap_clear,  "rtt_ap_clear",  "",                                "Clear anchor AP list"},
@@ -3291,8 +3469,10 @@ const QCLI_Command_Group_t rtt_cmd_group =
 
 void Initialize_RTT_Demo(void)
 {
+#ifdef NT_FN_FTM
     extern void nt_rtt_register_notify_callback(void (*callback)(int64_t));
     nt_rtt_register_notify_callback(nt_rtt_demo_notify);
+#endif
 #ifdef NT_FN_RTT_DEMO
     nt_unassoc_ftm_init();
 #endif

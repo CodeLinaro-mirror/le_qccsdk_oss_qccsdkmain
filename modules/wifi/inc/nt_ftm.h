@@ -550,10 +550,71 @@ void    nt_ftm_set_fac_th(uint8_t which, uint8_t val);
  * raw distance_mm per AP). Frame-level RSSI/SNR/fac have no discriminative
  * power for multipath and were rejected in favor of this: K=3~4, window=7
  * flags a step-change within 1 round while keeping a low false-positive
- * rate on stable data.
+ * rate on stable data. Window/K are runtime-tunable (see
+ * nt_ftm_set_round_filter_window/_k below); UNASSOC_FTM_FILTER_WINDOW_MAX is
+ * the ring buffer's fixed storage capacity, not the active window length.
  */
-#define UNASSOC_FTM_FILTER_WINDOW  7
-#define UNASSOC_FTM_FILTER_K       4
+#define UNASSOC_FTM_FILTER_WINDOW_MAX  7
+#define UNASSOC_FTM_FILTER_WINDOW      7  // default active window length (<= _MAX)
+#define UNASSOC_FTM_FILTER_K            4  // default K
+
+/*
+ * Step-change confirmation: a real device relocation shows up as several
+ * *consecutive* low_confidence rounds whose raw values agree with each
+ * other (low internal spread), because every round is measuring the same
+ * new distance. Multipath-induced rejections disagree with each other
+ * (each round locks onto a different false path), so this catches a real
+ * step change and resets the window immediately instead of waiting up to
+ * window_len rounds for it to be out-voted -- without treating persistent
+ * multipath disturbance as a step change (validated against a real
+ * 6-minute multipath disturbance capture: 0 false confirmations; and a
+ * synthetic permanent 5.3m->8.5m relocation: confirmed within 4 rounds).
+ */
+#define UNASSOC_FTM_STEP_CONFIRM_COUNT   4    // consecutive low_confidence rounds required to confirm a real step
+#define UNASSOC_FTM_STEP_CONFIRM_STD_MM  3000  // max stddev among those rounds' raw values to confirm
+
+/*
+ * Shortened confirm count for when an RSSI-drop alert (see
+ * UNASSOC_FTM_RSSI_DROP_TH below) fires during the current run of
+ * low_confidence rounds: a sudden RSSI drop is itself independent evidence
+ * the environment changed, so the run no longer needs COUNT consecutive
+ * agreeing rounds to rule out multipath before trusting the new value --
+ * observed on real data (trytun-0810-5 log) where a real relocation's RSSI
+ * dropped 46->27 on the first rejected round, yet distance-only confirm
+ * still had to wait out the full 4-round count, costing ~3 extra rounds
+ * (~40-60s at typical polling rate) of stale/low_confidence output.
+ */
+#define UNASSOC_FTM_STEP_CONFIRM_COUNT_RSSI  2    // consecutive rounds required when an RSSI-drop alert fired during this run
+
+/*
+ * Observed on real data (trytun-0809-1AP-5.15-6.15.log): the K*MAD threshold
+ * is fully self-scaling with no ceiling, so a disturbance widens MAD and
+ * therefore the threshold; if a second, larger disturbance follows before
+ * the window has fully flushed the first one back out, the widened
+ * threshold can swallow it completely (0 rounds flagged) instead of
+ * catching it. Three independent, composable mitigations -- all logged
+ * every round so real captures can be used to tune/validate them before
+ * deciding which to keep:
+ *
+ *  1) ABS_CAP_MM: hard ceiling on the K*MAD threshold regardless of how
+ *     wide MAD has grown.
+ *  2) ALERT_ROUNDS/_DIVISOR: for a few rounds after any rejection, the
+ *     threshold is tightened (divided by ALERT_DIVISOR) so a following
+ *     disturbance is judged against a stricter bar while the window is
+ *     still "dirty" from the first one.
+ *  3) RSSI_DROP_TH: avg per-round RSSI (set via
+ *     nt_unassoc_ftm_set_last_rssi(), tracked against a slow EMA baseline
+ *     over "clean" rounds only) dropping by more than this also triggers
+ *     the same alert state, even on a round the distance-only check would
+ *     have accepted -- RSSI has no discriminative power to *classify* a
+ *     round on its own, but a drop is a plausible independent signal that
+ *     "the environment changed," worth tightening distance judgement for.
+ */
+#define UNASSOC_FTM_FILTER_ABS_CAP_MM    2000 // hard ceiling on the K*MAD threshold, mm
+#define UNASSOC_FTM_FILTER_ALERT_ROUNDS   4    // rounds to stay tightened after a rejection or RSSI-drop signal
+#define UNASSOC_FTM_FILTER_ALERT_DIVISOR  2    // threshold divisor while in alert state
+#define UNASSOC_FTM_RSSI_DROP_TH          8    // avg FIR0_RSSI drop below the clean-round EMA baseline that counts as "environment disturbed" (raw register units, not calibrated dBm)
+#define UNASSOC_FTM_RSSI_EMA_SHIFT        3    // baseline EMA weight = 1/2^shift per clean round
 
 typedef struct {
     uint8_t  bssid[IEEE80211_ADDR_LEN]; // AP BSSID / MAC address
@@ -583,12 +644,40 @@ typedef struct {
 typedef struct {
     uint8_t  bssid[IEEE80211_ADDR_LEN];
     uint8_t  valid;
-    int64_t  history_mm[UNASSOC_FTM_FILTER_WINDOW]; // ring buffer of recent raw distance_mm (always raw, never smoothed)
-    uint8_t  history_head;                          // next ring-buffer write index
-    uint8_t  history_count;                         // valid entries so far, caps at UNASSOC_FTM_FILTER_WINDOW
+    int64_t  history_mm[UNASSOC_FTM_FILTER_WINDOW_MAX]; // ring buffer of recent raw distance_mm (always raw, never smoothed); only the first g_round_filter_window slots are live
+    uint8_t  history_head;                          // next ring-buffer write index, wraps at g_round_filter_window
+    uint8_t  history_count;                         // valid entries so far, caps at g_round_filter_window
     int64_t  smoothed_distance_mm;                  // filter output: raw distance_mm, or window median if flagged low_confidence
     uint8_t  low_confidence;                        // 1 = this round's raw distance_mm deviated > K*MAD from trailing window
+    int64_t  rejected_mm[UNASSOC_FTM_STEP_CONFIRM_COUNT]; // ring buffer of the raw values from the current run of consecutive low_confidence rounds
+    uint8_t  rejected_run_len;                       // length of the current consecutive-low_confidence run (caps at UNASSOC_FTM_STEP_CONFIRM_COUNT; only used to gate "have we seen >= required_count rounds yet", NOT for ring-buffer slot placement -- see rejected_write_idx)
+    uint8_t  rejected_write_idx;                     // uncapped write cursor into rejected_mm; slot = rejected_write_idx % COUNT. Kept separate from rejected_run_len so the ring buffer keeps rotating (instead of pinning to one slot) once a run outlasts COUNT rounds
+    uint8_t  alert_rounds_left;                      // >0: still inside the post-disturbance alert window (threshold divided by ALERT_DIVISOR); decremented each round
+    int32_t  rssi_baseline_x8;                       // slow EMA of avg RSSI over clean (non-alert) rounds, fixed-point x8 for 1/8 step precision; 0 = not yet seeded
+    uint8_t  rssi_baseline_valid;                    // 1 once rssi_baseline_x8 has been seeded by at least one clean round
+    uint8_t  rejected_run_had_rssi_alert;            // 1 if any round in the current low_confidence run also had rssi_alert set; shortens the step-confirm count to UNASSOC_FTM_STEP_CONFIRM_COUNT_RSSI
 } unassoc_ftm_bssid_history_t;
+
+/*
+ * Runtime get/set for the round-level K x MAD filter's window length and K
+ * multiplier. Debug/tuning knob only, session-only (resets to
+ * UNASSOC_FTM_FILTER_WINDOW/_K defaults on reboot/reflash). Window is
+ * clamped to [1, UNASSOC_FTM_FILTER_WINDOW_MAX]; changing it resets all
+ * BSSIDs' history so stale samples at the old window length aren't misread.
+ */
+uint8_t nt_ftm_get_round_filter_window(void);
+void    nt_ftm_set_round_filter_window(uint8_t window);
+uint8_t nt_ftm_get_round_filter_k(void);
+void    nt_ftm_set_round_filter_k(uint8_t k);
+
+/*
+ * Feeds this round's average FIR0_RSSI (raw register units) into the round
+ * filter for the current BSSID ahead of nt_unassoc_ftm_on_result(), so the
+ * RSSI-drop alert-state check (see UNASSOC_FTM_RSSI_DROP_TH) has a value to
+ * compare against the per-BSSID baseline. If never called, avg_rssi stays 0
+ * and the RSSI-drop check never fires (mitigations 1/2 above are unaffected).
+ */
+void nt_unassoc_ftm_set_last_rssi(uint8_t avg_rssi);
 
 typedef enum {
     UNASSOC_FTM_STATE_IDLE = 0,
