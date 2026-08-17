@@ -125,8 +125,8 @@ void prof_timer_dump(uint32_t dump_cfg);
 prof_irq_stats *prof_timer_irq_stats();
 
 #ifdef PROF_DRV_OS_REMOVE_IRQ
-void TaskRunCounterUpdate(uint64_t RunTime);
-void ulTaskSwitchedInTimeUpdate(uint64_t SwitchInTime);
+void TaskRunCounterUpdate(configRUN_TIME_COUNTER_TYPE RunTime);
+void ulTaskSwitchedInTimeUpdate(configRUN_TIME_COUNTER_TYPE SwitchInTime);
 #endif
 
 #ifdef PROF_DRV
