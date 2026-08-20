@@ -379,6 +379,7 @@ static QAT_Command_Status_t Extend_Command_MqttPubRaw(uint32_t Op_Type, uint32_t
             } else {
                 snprintf(buffer, MQTT_STR_BUFFER_LENGTH, "+MQTTPUBRAW:FAIL,%d\r\n", result);
                 rc = QAT_Response_Str(QAT_RC_ERROR, buffer);
+                QAT_Transfer_Mode_set(QAT_Transfer_Mode_AT_COMMAND_E, NULL);
             }
 
             break;

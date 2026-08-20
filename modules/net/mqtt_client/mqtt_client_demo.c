@@ -1202,12 +1202,11 @@ void mqtt_client_process_cmd(uint32_t sessionIndex)
             if (pMqttClientSess->mqttState == MQTT_CONNECTED) {
                 if (pMqttCommand->mqtt_cmd.publish.qos == MQTTQoS0) {
                     publishToTopic(pMqttContext, pMqttCommand, pMqttClientSess);
-                    qurt_signal_set(&pMqttTaskCtrl->mqtt_client_signal, MQTT_PUB_RAW_DONE);
                 } else {
                     publishToTopicWithQos(pMqttClientSess, pMqttCommand, pMqttClientSess->outgoingPublishPackets);
-                    qurt_signal_set(&pMqttTaskCtrl->mqtt_client_signal, MQTT_PUB_RAW_DONE);
                 }
             }
+            qurt_signal_set(&pMqttTaskCtrl->mqtt_client_signal, MQTT_PUB_RAW_DONE);
 
             break;
 
@@ -2435,14 +2434,14 @@ qapi_Status_t mqttc_publishRaw_Block(uint32_t len, char *block_buf)
 
     if (pMqttClientSess->mqttState != MQTT_CONNECTED) {
         MQTT_CLIENT_PRINTF("MQTT state:%d, is not in connected mode\n", pMqttClientSess->mqttState);
-        goto end;
+        goto fail;
     }
 
     MQTTClientCMD_t *pMqttCommand = &mqtt_client_cmd[sessionIndex_raw];
 
     if (pMqttCommand->cmd_type != MQTT_CMD_NONE) {
         MQTT_CLIENT_PRINTF("MQTT session:%d command is busy\n", sessionIndex_raw);
-        goto end;
+        goto fail;
     }
 
     pMqttCommand->mqtt_cmd.publish.payloadLength = len;
@@ -2511,12 +2510,12 @@ qapi_Status_t mqttc_publishRaw_Cache(uint32_t Parameter_Count, QAPI_Console_Para
 
     if (isIntegerValid == false) {
         MQTT_CLIENT_PRINTF("Invalid session id %s\n", Parameter_List[index].String_Value);
-        goto end;
+        return QAPI_ERR_INVALID_PARAM;
     }
 
     if (sessionIndex > MQTT_DEMO_SESSION_NUM) {
         MQTT_CLIENT_PRINTF("Invalid session id %d\n", sessionIndex);
-        goto end;
+        return QAPI_ERR_INVALID_PARAM;
     }
 
     index++;
@@ -2524,14 +2523,14 @@ qapi_Status_t mqttc_publishRaw_Cache(uint32_t Parameter_Count, QAPI_Console_Para
 
     if (pMqttClientSess->mqttState != MQTT_CONNECTED) {
         MQTT_CLIENT_PRINTF("MQTT state:%d, is not in connected mode\n", pMqttClientSess->mqttState);
-        goto end;
+        return QAPI_ERR_INVALID_PARAM;
     }
 
     MQTTClientCMD_t *pMqttCommand = &mqtt_client_cmd[sessionIndex];
 
     if (pMqttCommand->cmd_type != MQTT_CMD_NONE) {
         MQTT_CLIENT_PRINTF("MQTT session:%d command is busy\n", sessionIndex);
-        goto end;
+        return QAPI_ERR_INVALID_PARAM;
     }
 
     // assert(pMqttCommand->mqtt_cmd.publish.pTopicName == NULL);
