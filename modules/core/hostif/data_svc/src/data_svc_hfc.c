@@ -185,7 +185,11 @@ int32_t data_svc_hfc_recv_data_pkt(void *p_buff, uint16_t *buf_len, uint32_t tim
         memcpy(p_buff, msg.data, len);
 #endif
         ret = QAPI_OK;
-        free(msg.buf);
+        /* Workaround for the crash during bmps+mqtt long-term stress test:
+         * change free(msg.buf) to free(msg.data), both point to the same buffer,
+         * but msg.data remains valid while msg.buf is overwritten with the A5A5 
+         * when the crash occurs */
+        free(msg.data);
     }
 
     return ret;

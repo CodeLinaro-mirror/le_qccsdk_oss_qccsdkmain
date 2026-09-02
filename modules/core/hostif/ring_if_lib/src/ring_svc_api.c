@@ -400,6 +400,11 @@ uint8_t ringif_f2a_num_elems_to_clear(ring_ctx_t *p_ring_ctx)
     }
 }
 
+static inline void ring_memory_barrier(void)
+{
+    __asm volatile("dsb \n");
+}
+
 /*
  * @brief  Attach a packet pointer to an F2A ring and update index accordingly (F2A Ring Write Operation)
  * @param  ring_id        : Ring ID
@@ -437,6 +442,8 @@ bool ringif_f2a_pkt_attach(uint8_t ring_id, uint32_t *p_buf_start, uint32_t *p_b
     p_write_element->p_buf_start = p_buf_start;
     p_write_element->len = len;
     p_write_element->info = info;
+
+    ring_memory_barrier();
 
     *p_ring_ctx->p_write_idx = (curr_write_idx + 1) % p_ring_ctx->ring_num_elem;
     p_ring_ctx->ring_idx_clear_pending = 1;

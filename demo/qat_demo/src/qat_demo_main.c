@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "qat_demo.h"
+#include "qat_api.h"
 #ifdef FERMION_SILICON
 extern uint32_t UART_Send_direct(char *txbuf, uint32_t buflen);
 #define UART_SEND_DIRECT(str) UART_Send_direct((str), strlen(str))
@@ -72,5 +73,9 @@ void app_main(void)
         while (dead_loop)
             ;
     }
+
+    /* send event to host once boot up */
+    QAT_Response_Str(QAT_RC_QUIET, "+EVT:startup");
+
     UART_SEND_DIRECT("app_main over\r\n");
 }
