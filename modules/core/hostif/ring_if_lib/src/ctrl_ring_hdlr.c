@@ -496,7 +496,8 @@ void create_config_rings(void)
     }
 
     A_ASSERT(ring_id == A2F_RING_ID_CONFIG);
-    ringif_a2f_refill_bufs(ring_id, ringif_refill_ctrl_elem);
+    /* comment out the refill process for ctrl elem because we only use data elem, to save memory 16*256=4K*/
+    /* ringif_a2f_refill_bufs(ring_id, ringif_refill_ctrl_elem); */
 }
 
 /*
