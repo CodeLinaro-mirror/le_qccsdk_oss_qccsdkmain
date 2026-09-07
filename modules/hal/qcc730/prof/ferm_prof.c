@@ -160,7 +160,7 @@ static void prof_timer_callback(void *param)
 void prof_timer_os_snapshot(task_snap *snap)
 {
     unsigned long task_num;
-    uint32_t ulTotalTime;
+    configRUN_TIME_COUNTER_TYPE ulTotalTime;
     task_num = uxTaskGetNumberOfTasks();
 
     if (snap == NULL)
@@ -443,7 +443,7 @@ void prof_timer_os_stats_dump()
     TaskStatus_t *pxTaskStatusArray;
     TaskStatus_t task_status;
     unsigned long x, task_num;
-    uint32_t ulTotalTime;
+    configRUN_TIME_COUNTER_TYPE ulTotalTime;
     uint32_t stats_percentage = 0, stats_decimal = 0;
     uint64_t total_tick64, task_time64_usec, total_time64_usec;
     char *pcWriteBuffer;

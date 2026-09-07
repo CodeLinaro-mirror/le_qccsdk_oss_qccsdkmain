@@ -27,6 +27,7 @@
 #ifndef FREERTOS_CONFIG_H
 #define FREERTOS_CONFIG_H
 #include "nt_flags.h" /* Resolve the NT_TST_CPU_USAGE_CLI & NT_TST_PERF_TOOL. */
+#include "fwconfig_cmn.h" /* Resolve PROF_DRV for configRUN_TIME_COUNTER_TYPE. */
 #if defined(NT_HOSTED_SDK)
 #include "nt_hosted_app.h"
 #endif
@@ -93,9 +94,19 @@
 #define configUSE_STATS_FORMATTING_FUNCTIONS         1
 
 #ifdef CONFIG_PROF
-#define	configGENERATE_RUN_TIME_STATS				 1
-#define configUSE_STATS_FORMATTING_FUNCTIONS         1
-#define configSUPPORT_DYNAMIC_ALLOCATION			 1
+#ifndef configGENERATE_RUN_TIME_STATS
+#define configGENERATE_RUN_TIME_STATS                1
+#endif
+#define configSUPPORT_DYNAMIC_ALLOCATION             1
+#endif
+
+/* v10.4.5+ : the run-time counter width is now a kernel-configurable type.
+ * Under PROF_DRV the QC profiler keeps a 64-bit tick, which used to be an
+ * #ifdef inside tasks.c/task.h.  Express it through the upstream hook. */
+#ifdef PROF_DRV
+#define configRUN_TIME_COUNTER_TYPE                  uint64_t
+#else
+#define configRUN_TIME_COUNTER_TYPE                  uint32_t
 #endif
 
 /* Co-routine definitions. */
