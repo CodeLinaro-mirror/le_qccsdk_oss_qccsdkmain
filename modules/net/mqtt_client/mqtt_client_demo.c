@@ -127,6 +127,8 @@ extern uint8_t isRecvHex;
 static uint32_t sessionIndex_raw;
 static uint32_t total_len_one_raw;
 static uint32_t total_send_len_one_raw = 0;
+#define MQTT_PUB_RAW_PAYLOAD_BUF_SIZE 1600
+static char mqtt_pub_raw_payload_buf[MQTT_PUB_RAW_PAYLOAD_BUF_SIZE];
 /*-------------------------------------------------------------------------
  * Private Function Declarations
  *-----------------------------------------------------------------------*/
@@ -343,7 +345,8 @@ static void cleanupOutgoingPublishAt(PublishPackets_t *pOutgoingPublishPackets, 
     assert(pOutgoingPublishPackets != NULL);
     assert(index < MAX_OUTGOING_PUBLISHES);
 
-    if (pOutgoingPublishPackets[index].pubInfo.pPayload) {
+    if (pOutgoingPublishPackets[index].pubInfo.pPayload &&
+        pOutgoingPublishPackets[index].pubInfo.pPayload != mqtt_pub_raw_payload_buf) {
         free((char *)pOutgoingPublishPackets[index].pubInfo.pPayload);
         pOutgoingPublishPackets[index].pubInfo.pPayload = NULL;
     }
@@ -722,10 +725,12 @@ static int publishToTopic(MQTTContext_t *pMqttContext, MQTTClientCMD_t *pMqttCom
         //                   pMqttCommand->mqtt_cmd.publish.pTopicName);
     }
 
-    if (pMqttCommand->mqtt_cmd.publish.pPayload) {
+    if (pMqttCommand->mqtt_cmd.publish.pPayload &&
+        pMqttCommand->mqtt_cmd.publish.pPayload != mqtt_pub_raw_payload_buf) {
         free((char *)pMqttCommand->mqtt_cmd.publish.pPayload);
-        pMqttCommand->mqtt_cmd.publish.pPayload = NULL;
     }
+    pMqttCommand->mqtt_cmd.publish.pPayload = NULL;
+
     pMqttCommand->cmd_type = MQTT_CMD_NONE;
 
     total_send_len_one_raw += pMqttCommand->mqtt_cmd.publish.payloadLength;
@@ -2445,14 +2450,14 @@ qapi_Status_t mqttc_publishRaw_Block(uint32_t len, char *block_buf)
     }
 
     pMqttCommand->mqtt_cmd.publish.payloadLength = len;
-    pMqttCommand->mqtt_cmd.publish.pPayload = malloc(len);
-
-    if (pMqttCommand->mqtt_cmd.publish.pPayload == NULL) {
-        MQTT_CLIENT_PRINTF("MQTT session:%d malloc message fail.\n", sessionIndex_raw);
+    if (len > MQTT_PUB_RAW_PAYLOAD_BUF_SIZE) {
+        MQTT_CLIENT_PRINTF("MQTT session:%d payload len %d exceeds buf size %d.\n",
+                           sessionIndex_raw, len, MQTT_PUB_RAW_PAYLOAD_BUF_SIZE);
         goto fail;
     }
 
-    memcpy((char *)pMqttCommand->mqtt_cmd.publish.pPayload, block_buf, len);
+    memcpy(mqtt_pub_raw_payload_buf, block_buf, len);
+    pMqttCommand->mqtt_cmd.publish.pPayload = mqtt_pub_raw_payload_buf;
 
     if (pMqttCommand->mqtt_cmd.publish.pTopicName == NULL) {
         MQTT_CLIENT_PRINTF("Error:topic is not configured\n");
@@ -2475,10 +2480,12 @@ fail:
         pMqttCommand->mqtt_cmd.publish.pTopicName = NULL;
     }
 
-    if (pMqttCommand->mqtt_cmd.publish.pPayload) {
+    if (pMqttCommand->mqtt_cmd.publish.pPayload &&
+        pMqttCommand->mqtt_cmd.publish.pPayload != mqtt_pub_raw_payload_buf) {
         free((char *)pMqttCommand->mqtt_cmd.publish.pPayload);
-        pMqttCommand->mqtt_cmd.publish.pPayload = NULL;
     }
+
+    pMqttCommand->mqtt_cmd.publish.pPayload = NULL;
 
     return QAPI_ERR_INVALID_PARAM;
 }
