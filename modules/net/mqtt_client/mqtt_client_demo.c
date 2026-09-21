@@ -274,6 +274,44 @@ static int connectToServerWithBackoffRetries(MQTTClientSession_t *pMqttClientSes
                     /* Clean up the outgoing publishes waiting for ack as this new
                      * connection doesn't re-establish an existing session. */
                     cleanupOutgoingPublishes(pMqttClientSess->outgoingPublishPackets);
+
+#ifdef CONFIG_QAT_MQTT_DEMO
+                    /* Broker has no session, re-subscribe all previously subscribed topics.
+                     * Only applies to persistent session (cleanSession=false); if the user
+                     * explicitly requested a clean session, respect that intent. */
+                    if (!pMqttClientSess->connectInfo.cleanSession) {
+                        char resubBuffer[WRTMEM_STR_BUFFER_LENGTH];
+                        for (uint16_t i = 0; i < MQTT_SUB_TOPIC_PER_SESSION_MAX; i++) {
+                            if (pMqttClientSess->subscribeInfo[i].topicFilterLength == 0) {
+                                continue;
+                            }
+
+                            pMqttClientSess->subscribePacketIdentifier = MQTT_GetPacketId(pMqttContext);
+                            pMqttClientSess->subAckStatus = MQTTSubAckFailure;
+
+                            mqttStatus = MQTT_Subscribe(pMqttContext, &pMqttClientSess->subscribeInfo[i], 1,
+                                                        pMqttClientSess->subscribePacketIdentifier);
+
+                            if (mqttStatus != MQTTSuccess) {
+                                MQTT_CLIENT_PRINTF("Re-subscribe failed to send for topic %s, error = %s.\n",
+                                                pMqttClientSess->subscribeInfo[i].pTopicFilter,
+                                                MQTT_Status_strerror(mqttStatus));
+                                snprintf(resubBuffer, WRTMEM_STR_BUFFER_LENGTH, "+EVT:MQTT_SUBFAIL:%d,\"%s\"\n",
+                                        pMqttClientSess->sessionIndex,
+                                        pMqttClientSess->subscribeInfo[i].pTopicFilter);
+                                QAT_Response_Str(QAT_RC_QUIET, resubBuffer);
+                                continue;
+                            }
+
+                            MQTT_CLIENT_PRINTF("Re-subscribe sent for topic %s.\n",
+                                            pMqttClientSess->subscribeInfo[i].pTopicFilter);
+                            snprintf(resubBuffer, WRTMEM_STR_BUFFER_LENGTH, "+EVT:MQTT_SUBSUC:%d,\"%s\"",
+                                    pMqttClientSess->sessionIndex,
+                                    pMqttClientSess->subscribeInfo[i].pTopicFilter);
+                            QAT_Response_Str(QAT_RC_QUIET, resubBuffer);
+                        }
+                    }
+#endif
                 }
             }
 
@@ -963,7 +1001,8 @@ static int subscribeToTopic(MQTTClientSession_t *pMqttClientSess, MQTTClientCMD_
 
 #ifdef CONFIG_QAT_MQTT_DEMO
     for (uint16_t i = 0; i < MQTT_SUB_TOPIC_PER_SESSION_MAX; i++) {
-        if (strncmp(pMqttClientSess->subscribeInfo[i].pTopicFilter, pMqttCommand->mqtt_cmd.subscribe.pTopicFilter,
+        if (pMqttClientSess->subscribeInfo[i].pTopicFilter != NULL &&
+            strncmp(pMqttClientSess->subscribeInfo[i].pTopicFilter, pMqttCommand->mqtt_cmd.subscribe.pTopicFilter,
                     pMqttCommand->mqtt_cmd.subscribe.topicFilterLength) == 0) {
             snprintf(buffer, WRTMEM_STR_BUFFER_LENGTH, "+EVT:MQTT_SUBALREADY:\"%s\"\n",
                      pMqttCommand->mqtt_cmd.subscribe.pTopicFilter);
