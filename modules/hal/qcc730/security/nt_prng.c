@@ -21,6 +21,8 @@ void prng_enable_clock()
     ccu->ccu.CCU_R_CCU_ENABLE_CLK.bit.PRNG_ENABLE_CLK = 1;
 }
 
+static uint8_t prng_pm_cb_registered = 0;
+
 int8_t nt_prng_init(void);
 extern void pka_power_switch_to_config();
 void rng_power_state_change_cb(uint8_t evt, void *p_args)
@@ -74,8 +76,11 @@ int8_t nt_prng_init(void)
     val |= (1 << QWLAN_PRNG_R_PRNG_CONFIG_PRNG_EN_OFFSET);
     HAL_REG_WR(QWLAN_PRNG_R_PRNG_CONFIG_REG, val);
 
-    fpci_evt_cb_reg((ps_evt_cb_t)&rng_power_state_change_cb,
-                    PWR_EVT_WMAC_PRE_SLEEP | PWR_EVT_WMAC_POST_AWAKE | PWR_EVT_WMAC_SLEEP_ABORT, 10, NULL);
+    if (!prng_pm_cb_registered) {
+        fpci_evt_cb_reg((ps_evt_cb_t)&rng_power_state_change_cb,
+                        PWR_EVT_WMAC_PRE_SLEEP | PWR_EVT_WMAC_POST_AWAKE | PWR_EVT_WMAC_SLEEP_ABORT, 10, NULL);
+        prng_pm_cb_registered = 1;
+    }
 
     return 0;
 }

@@ -33,6 +33,7 @@
 
 struct pka_state *g_elppka_ctxt;
 static uint8_t pka_init_done = 0;
+static uint8_t pka_pm_cb_registered = 0;
 
 void pka_enable_clock(pka_state_t *ctxt)
 {
@@ -129,9 +130,13 @@ int pka_init(pka_state_t *ctxt)
 
     // initialize the SW mutex so only a single thread can access the PKA HW at a time
     qurt_mutex_create(&ctxt->mutex);
-
-    fpci_evt_cb_reg((ps_evt_cb_t)&pka_power_state_change_cb,
-                    PWR_EVT_WMAC_PRE_SLEEP | PWR_EVT_WMAC_POST_AWAKE | PWR_EVT_WMAC_SLEEP_ABORT, 10, NULL);
+    
+    /* The callback lifetime is the device lifetime, not the PKA HW lifetime. */
+    if (!pka_pm_cb_registered) {
+        fpci_evt_cb_reg((ps_evt_cb_t)&pka_power_state_change_cb,
+                        PWR_EVT_WMAC_PRE_SLEEP | PWR_EVT_WMAC_POST_AWAKE | PWR_EVT_WMAC_SLEEP_ABORT, 10, NULL);
+        pka_pm_cb_registered = 1;
+    }
 
     pka_init_done = 1;
     return 0;

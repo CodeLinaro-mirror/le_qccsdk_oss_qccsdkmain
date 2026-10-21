@@ -154,6 +154,9 @@ typedef struct flash_context_s {
 
 static flash_context_t flash_context;
 static bool flash_init_done = false;
+#if defined FEATURE_FPCI && !defined CONFIG_NON_OS
+static uint8_t flash_pm_cb_registered = 0;
+#endif
 /* Mutex to prevent concurrent accesses to the hardware */
 #ifndef CONFIG_NON_OS
 qurt_mutex_t flash_mutex;
@@ -943,8 +946,11 @@ FLASH_STATUS drv_flash_init()
         }
     }
 #if defined FEATURE_FPCI && !defined CONFIG_NON_OS
-    fpci_evt_cb_reg((ps_evt_cb_t)&flash_power_state_change_cb,
-                    PWR_EVT_WMAC_PRE_SLEEP | PWR_EVT_WMAC_POST_AWAKE | PWR_EVT_WMAC_SLEEP_ABORT, 10, NULL);
+    if (!flash_pm_cb_registered) {
+        fpci_evt_cb_reg((ps_evt_cb_t)&flash_power_state_change_cb,
+                        PWR_EVT_WMAC_PRE_SLEEP | PWR_EVT_WMAC_POST_AWAKE | PWR_EVT_WMAC_SLEEP_ABORT, 10, NULL);
+        flash_pm_cb_registered = 1;
+    }
 #endif
 
     flash_init_done = true;
@@ -998,9 +1004,11 @@ FLASH_STATUS drv_flash_deinit(uint32_t dereg)
 #endif
 
 #if defined FEATURE_FPCI && !defined CONFIG_NON_OS
-    if (dereg)
+    if (dereg) {
         fpci_evt_cb_dereg((ps_evt_cb_t)&flash_power_state_change_cb,
                           PWR_EVT_WMAC_PRE_SLEEP | PWR_EVT_WMAC_POST_AWAKE | PWR_EVT_WMAC_SLEEP_ABORT);
+        flash_pm_cb_registered = 0;
+    }
 #endif
 
     flash_init_done = 0;
