@@ -616,14 +616,14 @@ TlsTransportStatus_t TLS_FreeRTOS_Connect(NetworkContext_t *pNetworkContext, con
 
     /* Initialize TLS contexts and set credentials. */
     if (returnStatus == TLS_TRANSPORT_SUCCESS) {
+        /* tlsSetup() inits the ssl contexts first, so free them even if it fails midway. */
+        isTlsSetup = pdTRUE;
         returnStatus = tlsSetup(pNetworkContext, pHostName, pNetworkCredentials);
         mbedtls_ssl_conf_read_timeout(&(pTlsTransportParams->sslContext.config), SSL_TLS_HANDSHAKE_TIMEOUT);
     }
 
     /* Perform TLS handshake. */
     if (returnStatus == TLS_TRANSPORT_SUCCESS) {
-        isTlsSetup = pdTRUE;
-
         returnStatus = tlsHandshake(pNetworkContext, pNetworkCredentials);
     }
 

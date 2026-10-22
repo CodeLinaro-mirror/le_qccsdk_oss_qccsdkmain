@@ -105,6 +105,7 @@
 #define MQTT_UNSUB         0x10
 #define MQTT_DISCONN       0x20
 #define MQTT_PKT_RECV      0x40
+#define MQTT_CONNECTED     0x80
 /*-------------------------------------------------------------------------
  * Variables
  *-----------------------------------------------------------------------*/
@@ -113,6 +114,12 @@ MQTTClientSession_t mqtt_client_sess[MQTT_DEMO_SESSION_NUM];
 MQTTClientCMD_t mqtt_client_cmd[MQTT_DEMO_SESSION_NUM];
 bool mqttThreadCreated = false;
 bool mqttRxThreadCreated = false;
+
+/* Set while a connect is in progress for the session (the background "connect &"
+ * thread is reading tlsCredentials to establish TLS). cleanupNetworkCredentials()
+ * waits for this to clear before freeing those credentials, so a destroy cannot
+ * pull pRootCa/pClientCert/pPrivateKey out from under an active connect. */
+static volatile bool mqtt_connecting[MQTT_DEMO_SESSION_NUM] = {false};
 
 MQTTTaskCtrl_t mqtt_task_ctrl = {.mqtt_keepalive_timer = NULL,
                                  .mqtt_client_signal = 0,
@@ -195,6 +202,10 @@ static int connectToServerWithBackoffRetries(MQTTClientSession_t *pMqttClientSes
     uint16_t nextRetryBackOff = 0U;
     NetworkContext_t *pNetworkContext = &pMqttClientSess->networkContext;
     MQTTContext_t *pMqttContext = &pMqttClientSess->mqttContext;
+
+    /* Mark connect-in-progress: cleanupNetworkCredentials() waits on this before
+     * freeing the credentials this function reads. */
+    mqtt_connecting[pMqttClientSess->sessionIndex] = true;
 
     /* Initialize reconnect attempts and interval */
     BackoffAlgorithm_InitializeParams(&reconnectParams, CONNECTION_RETRY_BACKOFF_BASE_MS,
@@ -345,6 +356,8 @@ static int connectToServerWithBackoffRetries(MQTTClientSession_t *pMqttClientSes
         }
     } while ((returnStatus == EXIT_FAILURE) && (backoffAlgStatus == BackoffAlgorithmSuccess));
 
+    mqtt_connecting[pMqttClientSess->sessionIndex] = false;
+
     return returnStatus;
 }
 
@@ -404,8 +417,12 @@ static void cleanupOutgoingPublishes(PublishPackets_t *pOutgoingPublishPackets)
 {
     assert(pOutgoingPublishPackets != NULL);
 
+    uint8_t index;
+
     /* Clean up all the outgoing publish packets. */
-    (void)memset(pOutgoingPublishPackets, 0x00, sizeof(pOutgoingPublishPackets));
+    for (index = 0; index < MAX_OUTGOING_PUBLISHES; index++) {
+        cleanupOutgoingPublishAt(pOutgoingPublishPackets, index);
+    }
 }
 
 /*-----------------------------------------------------------*/
@@ -1297,7 +1314,8 @@ void mqtt_client_process_cmd(uint32_t sessionIndex)
                 }
             }
             if (isAllSessionDisconn) {
-                mqttRxThreadCreated = false;
+                /* rx task stays resident and is reused on the next connect; it is
+                 * simply parked on qurt_signal_wait(MQTT_CONNECTED) until then. */
                 if (pMqttTaskCtrl->mqtt_keepalive_created) {
                     nt_stop_timer(pMqttTaskCtrl->mqtt_keepalive_timer);
                     if (nt_delete_timer(pMqttTaskCtrl->mqtt_keepalive_timer) != NT_TIMER_SUCCESS) {
@@ -1328,6 +1346,27 @@ void mqttc_rx_task(void __attribute__((__unused__)) * pvParameters)
     memset(&read_fds, 0, sizeof(read_fds));
 
     do {
+        state_connected = 0;
+
+        /* Check if any session is CONNECTED */
+        for (sessionIndex = 0; sessionIndex < MQTT_DEMO_SESSION_NUM; sessionIndex++) {
+            pMqttClientSess = &mqtt_client_sess[sessionIndex];
+            if (pMqttClientSess->mqttState == MQTT_CONNECTED) {
+                state_connected = 1;
+                break;
+            }
+        }
+
+        /* If no CONNECTED session, wait for connection signal. The rx task is
+         * resident for the lifetime of the client; it parks here until a new
+         * connection wakes it with MQTT_CONNECTED and is reused. */
+        if (!state_connected) {
+            qurt_signal_wait(&pMqttTaskCtrl->mqtt_client_signal, MQTT_CONNECTED,
+                             QURT_SIGNAL_ATTR_CLEAR_MASK | QURT_SIGNAL_ATTR_WAIT_ANY);
+            continue;
+        }
+
+        /* Prepare fd_set for select() */
         for (sessionIndex = 0; sessionIndex < MQTT_DEMO_SESSION_NUM; sessionIndex++) {
             pMqttClientSess = &mqtt_client_sess[sessionIndex];
             pNetworkContext = pMqttClientSess->mqttContext.transportInterface.pNetworkContext;
@@ -1343,10 +1382,9 @@ void mqttc_rx_task(void __attribute__((__unused__)) * pvParameters)
                 max_fd = pPlaintextParams->socketDescriptor > prev_fd ? pPlaintextParams->socketDescriptor : prev_fd;
 
                 prev_fd = pPlaintextParams->socketDescriptor;
-
-                state_connected = 1;
             }
         }
+
         if (state_connected) {
             selectStatus = select(max_fd + 1, &read_fds, NULL, NULL, NULL);
             qurt_signal_set(&pMqttTaskCtrl->mqtt_client_signal, MQTT_PKT_RECV);
@@ -1355,10 +1393,6 @@ void mqttc_rx_task(void __attribute__((__unused__)) * pvParameters)
         prev_fd = 0;
         state_connected = 0;
         memset(&read_fds, 0, sizeof(read_fds));
-
-        if (mqttRxThreadCreated == false) {
-            nt_osal_thread_delete(NULL);
-        }
     } while (1);
 }
 void mqttc_task(void __attribute__((__unused__)) * pvParameters)
@@ -1448,6 +1482,8 @@ void mqttc_task(void __attribute__((__unused__)) * pvParameters)
                 if (returnStatus == EXIT_SUCCESS) {
                     pMqttClientSess->mqttState = MQTT_CONNECTED;
                     recover_from_disconn = 1;
+                    /* Notify mqttc_rx_task that connection is ready */
+                    qurt_signal_set(&pMqttTaskCtrl->mqtt_client_signal, MQTT_CONNECTED);
 #ifdef CONFIG_QAT_MQTT_DEMO
                     snprintf(buffer, WRTMEM_STR_BUFFER_LENGTH, "+EVT:MQTT_CONNECTED:%d,%d,\"%s\",%d,%d",
                              pMqttClientSess->sessionIndex, pMqttClientSess->mqttTransportScheme,
@@ -1520,6 +1556,11 @@ static void mqtt_client_help()
 void cleanupNetworkCredentials(MQTTClientSession_t *pMqttClientSess)
 {
     assert(pMqttClientSess != NULL);
+
+    /* Do not free credentials while a connect is still reading them. */
+    while (mqtt_connecting[pMqttClientSess->sessionIndex]) {
+        qurt_thread_sleep(10);
+    }
 
     pMqttClientSess->mqttTransportScheme = MQTT_OVER_TCP;
 
@@ -2174,7 +2215,10 @@ qapi_Status_t mqttc_connect(uint32_t Parameter_Count, QAPI_Console_Parameter_t *
     returnStatus = initializeMqtt(pMqttClientSess);
 
     if (returnStatus == EXIT_SUCCESS) {
-        returnStatus = connectToServerWithBackoffRetries(pMqttClientSess, CONNECTION_RETRY_MAX_ATTEMPTS);
+        /* Single attempt on first connect: the backoff retries kept the background
+         * "connect &" thread alive for tens of seconds, widening the window for a
+         * destroy to race the credential free. Auto-reconnect already uses 1. */
+        returnStatus = connectToServerWithBackoffRetries(pMqttClientSess, 1);
     }
 
     if (returnStatus == EXIT_SUCCESS) {
@@ -2201,6 +2245,8 @@ qapi_Status_t mqttc_connect(uint32_t Parameter_Count, QAPI_Console_Parameter_t *
 #else
         MQTT_CLIENT_PRINTF("MQTT connect successfully.\n");
 #endif
+        /* Notify mqttc_rx_task that connection is ready */
+        qurt_signal_set(&pMqttTaskCtrl->mqtt_client_signal, MQTT_CONNECTED);
     } else {
         pMqttClientSess->mqttState = MQTT_DISCONNECT;
     }
@@ -2915,6 +2961,7 @@ void cleanupMqttSession(MQTTClientSession_t *pMqttClientSess)
 {
     assert(pMqttClientSess != NULL);
 
+    cleanupOutgoingPublishes(pMqttClientSess->outgoingPublishPackets);
     cleanupNetworkCredentials(pMqttClientSess);
     cleanupConnectInfo(pMqttClientSess);
 }
