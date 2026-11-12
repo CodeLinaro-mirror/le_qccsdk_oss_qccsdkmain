@@ -21,6 +21,7 @@
 #include "ethernet.h"
 #include "ip4.h"
 #include "udp.h"
+#include "com_api.h"
 
 #define TEST_SLP_TYPE_MCU     1
 #define TEST_SLP_TYPE_LIGHT   2
@@ -55,6 +56,30 @@ uint8_t bmps_cb_uc_bc_wakeup = 0;
 bool bmps_lowpower_infinite_task_created = false;
 
 extern lpr_wmi_t g_lowpower_wmi;
+
+/*
+ * imps_scan_connect_test state.
+ * Flow per round: IMPS wakes after IMPS_SLEEP_MS -> POST_AWAKE callback disables IMPS and
+ * signals the task -> task scans, connects (open AP), disconnects, then re-enters IMPS.
+ */
+#define IMPS_SLEEP_MS              5000u   /* IMPS sleep time */
+#define IMPS_RECNX_WAIT_MS         100u    /* wait before sleeping after disconnect */
+#define IMPS_CMD_PROC_MS           100u    /* wmi_wait passed to qapi_imps_cfg() */
+#define IMPS_STA_CONNECT_TIMEOUT_MS    15000u  /* max wait for the STA to get connected */
+#define IMPS_STA_DISCONNECT_TIMEOUT_MS 3000u   /* max wait for the STA to get disconnected */
+#define IMPS_DEVICE_ID             1u      /* NT_DEV_STA_ID */
+#define IMPS_DEFAULT_LOOPS         0u      /* rounds when [loops] is omitted, 0 = infinite */
+#define IMPS_SIG_WAKE 0x1u /* set by the POST_AWAKE callback: run one scan+connect round */
+
+static volatile uint8_t s_imps_running = 0;                  /* test active; cleared to stop the task */
+static qurt_signal_t s_imps_signal;                          /* signal between the power callback and the task */
+static char s_imps_ssid[__QAPI_WLAN_MAX_SSID_LEN + 1];       /* target AP (open mode only) */
+static uint32_t s_imps_loops = 0;                            /* rounds to run, 0 = infinite */
+static uint32_t s_imps_round = 0;                            /* rounds done so far */
+static uint32_t s_imps_scan_fail = 0;                        /* Start_Scan returned an error */
+static uint32_t s_imps_scan_zero = 0;                        /* scan finished with 0 results */
+static uint32_t s_imps_conn_ok = 0;                          /* connect succeeded */
+static uint32_t s_imps_conn_fail = 0;                        /* connect failed or timed out */
 
 bool wakeup_cb_bcmc_filter_dtim(uint16_t type, bool bm_cast, void *wifi_frame, uint16_t len);
 void test_sleep_cb()
@@ -850,6 +875,199 @@ static qapi_Status_t bmps_stats(uint32_t Parameter_Count, QAPI_Console_Parameter
 
     return QAPI_ERROR_CONSOLE_COMMAND_STATUS_USAGE;
 }
+
+static bool imps_sta_connected(void)
+{
+    extern dev_common_t *gpDevCommon;
+
+    return gpDevCommon && gpDevCommon->devp[NT_DEV_STA_ID] && CM_DEVICE_CONNECTED(gpDevCommon->devp[NT_DEV_STA_ID]);
+}
+
+/* Open mode only: auth/crypt are fixed to NONE, no password support. */
+static bool imps_sta_connect(void)
+{
+    qapi_WLAN_Auth_Mode_e auth_mode = QAPI_WLAN_AUTH_NONE_E;
+    qapi_WLAN_Crypt_Type_e crypt_type = QAPI_WLAN_CRYPT_NONE_E;
+    qapi_Status_t rc;
+    uint32_t waited;
+
+    qapi_WLAN_Set_Param(IMPS_DEVICE_ID, __QAPI_WLAN_PARAM_GROUP_WIRELESS_SECURITY,
+                        __QAPI_WLAN_PARAM_GROUP_SECURITY_AUTH_MODE,
+                        (void *)&auth_mode, sizeof(auth_mode), FALSE);
+    qapi_WLAN_Set_Param(IMPS_DEVICE_ID, __QAPI_WLAN_PARAM_GROUP_WIRELESS_SECURITY,
+                        __QAPI_WLAN_PARAM_GROUP_SECURITY_ENCRYPTION_TYPE,
+                        (void *)&crypt_type, sizeof(crypt_type), FALSE);
+    qapi_WLAN_Set_Param(0, __QAPI_WLAN_PARAM_GROUP_WIRELESS,
+                        __QAPI_WLAN_PARAM_GROUP_WIRELESS_SSID,
+                        (void *)s_imps_ssid, strlen(s_imps_ssid), FALSE);
+
+    rc = qapi_WLAN_Commit(IMPS_DEVICE_ID);
+    if (rc != QAPI_OK) {
+        printf("imps_scan_connect_test: #%u: qapi_WLAN_Commit FAILED rc=%d\r\n", s_imps_round, (int)rc);
+        return false;
+    }
+
+    for (waited = 0; waited < IMPS_STA_CONNECT_TIMEOUT_MS; waited += 100) {
+        nt_osal_delay(100);
+        if (imps_sta_connected()) {
+            printf("imps_scan_connect_test: #%u: connected (waited %u ms)\r\n", s_imps_round, waited + 100);
+            return true;
+        }
+    }
+    printf("imps_scan_connect_test: #%u: connect timeout (%u ms)\r\n", s_imps_round, IMPS_STA_CONNECT_TIMEOUT_MS);
+    return false;
+}
+
+static void imps_sta_disconnect(void)
+{
+    uint32_t waited;
+
+    qapi_WLAN_Disconnect(IMPS_DEVICE_ID);
+    for (waited = 0; waited < IMPS_STA_DISCONNECT_TIMEOUT_MS && imps_sta_connected(); waited += 100)
+        nt_osal_delay(100);
+}
+
+static void imps_cb(uint8_t evt, const void *p_args)
+{
+    (void)p_args;
+    if (!s_imps_running)
+        return;
+
+    if (evt == PWR_EVT_WMAC_POST_AWAKE) {
+        printf("imps_scan_connect_test: POST_AWAKE -> signal task\r\n");
+        qapi_imps_disable_sleep();
+        qurt_signal_set(&s_imps_signal, IMPS_SIG_WAKE);
+    }
+
+    if (evt == PWR_EVT_WMAC_SLEEP_ABORT) {
+        printf("imps_scan_connect_test: SLEEP_ABORT -> re-enter IMPS\r\n");
+        qapi_imps_disable_sleep();
+        qapi_imps_enter_sleep(1, IMPS_RECNX_WAIT_MS, IMPS_SLEEP_MS);
+    }
+}
+
+static void imps_task(void *arg)
+{
+    (void)arg;
+    qapi_WLAN_Scan_Comp_Evt_t evt;
+    int16_t bss_cnt;
+    uint32_t fail_before;
+
+    printf("imps_scan_connect_test: task started\r\n");
+
+    while (s_imps_running) {
+        qurt_signal_wait(&s_imps_signal,
+                         IMPS_SIG_WAKE,
+                         QURT_SIGNAL_ATTR_CLEAR_MASK | QURT_SIGNAL_ATTR_WAIT_ANY);
+        if (!s_imps_running)
+            break;
+
+        s_imps_round++;
+        fail_before = s_imps_scan_fail + s_imps_scan_zero + s_imps_conn_fail;
+        printf("imps_scan_connect_test: #%u: awake, scanning...\r\n", s_imps_round);
+
+        if (qapi_WLAN_Start_Scan(0, NULL) != QAPI_OK) {
+            s_imps_scan_fail++;
+            printf("imps_scan_connect_test: #%u: Start_Scan FAILED\r\n", s_imps_round);
+        } else {
+            memset(&evt, 0, sizeof(evt));
+            bss_cnt = 0;
+            qapi_WLAN_Get_Scan_Results(0, &evt, &bss_cnt);
+            bss_cnt = evt.num_bss_cur;
+            if (bss_cnt == 0)
+                s_imps_scan_zero++;
+            printf("imps_scan_connect_test: #%u: scan %d results\r\n", s_imps_round, bss_cnt);
+        }
+
+        printf("imps_scan_connect_test: #%u: connecting to '%s' (open)...\r\n", s_imps_round, s_imps_ssid);
+        if (imps_sta_connect())
+            s_imps_conn_ok++;
+        else
+            s_imps_conn_fail++;
+
+        imps_sta_disconnect();
+
+        printf("imps_scan_connect_test: #%u: round %s (total scan_fail=%u scan_zero=%u conn_ok=%u conn_fail=%u)\r\n",
+               s_imps_round,
+               (s_imps_scan_fail + s_imps_scan_zero + s_imps_conn_fail) != fail_before ? "FAIL" : "PASS",
+               s_imps_scan_fail, s_imps_scan_zero, s_imps_conn_ok, s_imps_conn_fail);
+
+        if (s_imps_loops > 0 && s_imps_round >= s_imps_loops) {
+            printf("imps_scan_connect_test: reached %u loops, stopping\r\n", s_imps_loops);
+            s_imps_running = 0;
+            break;
+        }
+
+        qurt_signal_clear(&s_imps_signal, IMPS_SIG_WAKE);
+        printf("imps_scan_connect_test: #%u: re-entering IMPS...\r\n", s_imps_round);
+        qapi_imps_enter_sleep(1, IMPS_RECNX_WAIT_MS, IMPS_SLEEP_MS);
+    }
+
+    printf("imps_scan_connect_test: task exit: rounds=%u scan_fail=%u scan_zero=%u conn_ok=%u conn_fail=%u\r\n",
+           s_imps_round, s_imps_scan_fail, s_imps_scan_zero, s_imps_conn_ok, s_imps_conn_fail);
+    qapi_imps_disable_sleep();
+    qapi_bmps_sleep_wakeup_cb((ps_evt_cb_t)&imps_cb, 0);
+    qapi_pm_enable(0);
+    s_imps_running = 0;
+    vTaskDelete(NULL);
+}
+
+static qapi_Status_t imps_scan_connect_test(uint32_t Parameter_Count,
+                                            QAPI_Console_Parameter_t *Parameter_List)
+{
+    qapi_Status_t rc;
+    size_t ssid_len;
+
+    if (Parameter_Count < 1 || !Parameter_List || !Parameter_List[0].String_Value) {
+        return QAPI_ERROR_CONSOLE_COMMAND_STATUS_USAGE;
+    }
+
+    if (s_imps_running) {
+        printf("imps_scan_connect_test: already running\r\n");
+        return QAPI_OK;
+    }
+
+    ssid_len = strlen(Parameter_List[0].String_Value);
+    if (ssid_len == 0 || ssid_len > __QAPI_WLAN_MAX_SSID_LEN) {
+        return QAPI_ERROR_CONSOLE_COMMAND_STATUS_USAGE;
+    }
+    memcpy(s_imps_ssid, Parameter_List[0].String_Value, ssid_len);
+    s_imps_ssid[ssid_len] = '\0';
+
+    s_imps_loops = IMPS_DEFAULT_LOOPS;
+    if (Parameter_Count >= 2 && Parameter_List[1].Integer_Is_Valid)
+        s_imps_loops = Parameter_List[1].Integer_Value;
+
+    s_imps_round = 0;
+    s_imps_scan_fail = 0;
+    s_imps_scan_zero = 0;
+    s_imps_conn_ok = 0;
+    s_imps_conn_fail = 0;
+    qurt_signal_create(&s_imps_signal);
+
+    printf("imps_scan_connect_test: ssid='%s' (open) loops=%u sleep=%ums\r\n", s_imps_ssid, s_imps_loops,
+           IMPS_SLEEP_MS);
+
+    qapi_pm_enable(1);
+    qapi_imps_cfg(1, IMPS_SLEEP_MS, IMPS_RECNX_WAIT_MS, IMPS_CMD_PROC_MS, 0, qapi_mcu_sleep);
+
+    rc = qapi_bmps_sleep_wakeup_cb((ps_evt_cb_t)&imps_cb, 1);
+    if (rc != QAPI_OK) {
+        printf("imps_scan_connect_test: register cb fail rc=%d\r\n", (int)rc);
+        qapi_pm_enable(0);
+        return rc;
+    }
+
+    s_imps_running = 1;
+    nt_qurt_thread_create(imps_task, "imps_task", 2048, NULL, 6, NULL);
+
+    qapi_imps_disable_sleep();
+    qapi_imps_enter_sleep(1, IMPS_RECNX_WAIT_MS, IMPS_SLEEP_MS);
+
+    printf("imps_scan_connect_test: started. Each IMPS wakeup: scan + connect + disconnect.\r\n");
+    return QAPI_OK;
+}
+
 const QAPI_Console_Command_t lowpower_shell_cmds[] = {
     // cmd_function    cmd_string               usage_string             description
     {pm_enable, "pm_enable", "<1/0>", "Enable/disable system power management\n"},
@@ -884,7 +1102,9 @@ const QAPI_Console_Command_t lowpower_shell_cmds[] = {
     {bmps_power_optimization_enable, "bmps_power_optimization_enable", "<1/0>", "bmps_power_optimization_enable\n"},
     {bmps_compress_qos_null_enable, "bmps_compress_qos_null_enable", "<1/0>", "bmps_compress_qos_null_enable\n"},
     {bmps_stats, "bmps_stats", "bmps_stats get: to get the stats\nbmps_stats set <period>: to set the period to record the stats", "bmps_stats\n"},
-
+    {imps_scan_connect_test, "imps_scan_connect_test", "<ssid> [loops]",
+     "IMPS test: on every IMPS wakeup scan + connect (open mode only) + disconnect, then re-enter IMPS. "
+     "loops=0 (default) is infinite. Run 'wlan enable' first\n"},
 };
 
 const QAPI_Console_Command_Group_t lowpower_shell_cmd_group = {
